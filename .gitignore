@@ -5,3 +5,5 @@ out/
 __pycache__/
 *.log
 .pw-browsers/
+node_modules/
+web/dist/

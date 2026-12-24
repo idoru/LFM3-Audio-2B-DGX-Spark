@@ -1,4 +1,4 @@
-"""Tool schemas advertised to the model. Implementations live in the browser (web/tools.js)."""
+"""Tool schemas advertised to the model. Implementations live in the browser (frontend/tools.ts)."""
 
 
 def _fn(

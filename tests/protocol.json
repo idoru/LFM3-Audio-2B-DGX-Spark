@@ -1,0 +1,15 @@
+{
+  "ready": {
+    "type": "ready",
+    "voice": false,
+    "tools": ["answer_from_knowledge", "get_current_time", "get_weather", "set_timer", "add_todo", "list_todos", "set_volume", "set_theme"],
+    "context_tokens": 128,
+    "max_context": 30000
+  },
+  "serverTools": ["answer_from_knowledge"],
+  "microphone": [0, 128, 0, 0, 255, 127],
+  "reply": [1, 0, 0, 0, 1, 128, 0, 0, 255, 127],
+  "turnStart": {"type":"turn_start","turn":1},
+  "text": {"type":"text","turn":1,"delta":"Hello"},
+  "turnEnd": {"type":"turn_end","turn":1,"text":"Hello","reason":"stop","stats":{"reason":"stop","ttft_ms":12,"ttfa_ms":null}}
+}

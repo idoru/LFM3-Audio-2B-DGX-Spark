@@ -4,7 +4,7 @@
 torch==2.15.0
 transformers==5.27.1
 accelerate==1.16.0
-librosa==1.0.1
+librosa==1.1.0
 soundfile==0.14.0
 numpy==2.5.5
 fastapi==0.168.3

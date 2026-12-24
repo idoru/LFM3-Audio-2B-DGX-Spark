@@ -39,7 +39,7 @@ async def turn(ws: ClientConnection, out_wav: str) -> tuple[str, dict, np.ndarra
             print(f"   agent tool {m['name']}({m['arguments']})")
         elif m["type"] == "turn_end":
             pcm = np.concatenate(audio) if audio else np.zeros(0, dtype=np.int16)
-            if not len(pcm):
+            if not len(pcm) or m["reason"] != "stop":
                 raise RuntimeError(f"Expected streamed speech, got {m}")
             sf.write(out_wav, pcm, 24000)
             print(f"   reply: {text!r}")
@@ -50,7 +50,7 @@ async def turn(ws: ClientConnection, out_wav: str) -> tuple[str, dict, np.ndarra
             )
             return text, m["stats"], pcm
         elif m["type"] == "error":
-            print("   ERROR", m["message"])
+            raise RuntimeError(m["message"])
 
 
 async def speak(ws: ClientConnection, path: str) -> None:
@@ -84,20 +84,21 @@ async def main() -> None:
         await turn(ws, "out/e2e_reply2.wav")
         print("\n== barge-in: interrupt a long answer after 1.5 s ==")
         await ws.send(json.dumps({"type": "text", "text": "Tell me a long story about a lighthouse keeper."}))
-        t = time.perf_counter()
-        while time.perf_counter() - t < 1.5:
-            await asyncio.wait_for(ws.recv(), 30)
+        # The next utterance must interrupt an in-flight reply, even if token delivery stalls.
+        await asyncio.sleep(1.5)
         await speak(ws, args.wav)
-        # drain until the interrupted turn and the new one both end
-        ends = 0
-        while ends < 1:
+        while True:
             msg = await asyncio.wait_for(ws.recv(), 60)
             if isinstance(msg, str):
-                m = json.loads(msg)
-                if m["type"] == "turn_end":
-                    print(f"   first turn ended: reason={m['reason']}")
-                    ends += 1
+                event = json.loads(msg)
+                if event["type"] == "error":
+                    raise RuntimeError(event["message"])
+                if event["type"] == "turn_end":
+                    if event["reason"] != "interrupted":
+                        raise RuntimeError(f"Expected barge-in to interrupt the story, got {event}")
+                    break
         await turn(ws, "out/e2e_reply3.wav")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

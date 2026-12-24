@@ -74,6 +74,7 @@ async def check(page: Page, socket: str, directory: str) -> None:
         print("Two warm reloads retained a single completed item")
         await send(page, "Please start a 5 minute timer named Tea.")
         await expect(page.locator("#timers")).to_contain_text("Tea", timeout=30000)
+        await page.locator(".tool .res").filter(has_text="timer_id").wait_for()
         # Kill the host without closing the harness. Its Python socket and GPU cache disappear too.
         proc.kill()
         await proc.wait()
@@ -111,10 +112,7 @@ async def check(page: Page, socket: str, directory: str) -> None:
             await proc.wait()
 
 
-async def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("socket")
-    socket = str(await asyncio.to_thread(Path(parser.parse_args().socket).resolve))
+async def run(socket: str) -> None:
     with tempfile.TemporaryDirectory() as directory:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch()
@@ -129,4 +127,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("socket")
+    asyncio.run(run(str(Path(parser.parse_args().socket).resolve())))

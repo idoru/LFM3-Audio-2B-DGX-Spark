@@ -1,16 +1,14 @@
 """Exercise the streaming protocol without model weights, a microphone, or a GPU."""
 
-import asyncio
 import threading
 import time
-from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import torch
-from fastapi import WebSocket
+from transformers.generation.streamers import BaseStreamer
 
-from server.app import Conversation
-from server.engine import Engine, _AudioStream, parse_tool_calls, visible_text
+from server.engine import Engine, Session, _AudioStream, parse_tool_calls, visible_text
 
 
 class StreamingTests(TestCase):
@@ -36,27 +34,32 @@ class StreamingTests(TestCase):
         self.assertEqual(batches, [(2, False), (4, False), (1, True)])
         self.assertEqual(stream.frame_count, 7)
 
+    def test_restored_voice_replaces_only_a_silent_first_sample(self) -> None:
+        for voice, restored, first, retry in [
+            (True, True, 11, True),  # ordinary text would lose voice
+            (True, True, 12, False),  # native tool call
+            (True, True, 13, False),  # interleaved
+            (False, True, 11, False),
+            (True, False, 11, False),
+        ]:
+            with self.subTest(voice=voice, restored=restored, first=first):
+                engine = Mock(spec=Engine)
+                engine.voice_starts = {12, 13}
+                engine.im_end = 99
+                engine.model = Mock()
+                engine.tok = Mock()
+                engine.tok.decode.return_value = "reply"
+                engine._ids.return_value = torch.tensor([[42]])
+                session = Session(cache=Mock(), voice=voice, restored=restored)
+                deltas: list[str] = []
 
-class ConversationTests(IsolatedAsyncioTestCase):
-    async def test_browser_tool_result_matches_request(self) -> None:
-        conv = Conversation(Mock(spec=WebSocket), Mock(spec=Engine))
-        call = {"name": "get_weather", "arguments": {"city": "Paris"}}
-        pending = asyncio.create_task(conv._call_tool(call, 1, threading.Event()))
-        message = await asyncio.wait_for(conv.out.get(), 2)
-        if isinstance(message, bytes):
-            self.fail("Expected a tool request")
-        result = {"temperature": 14}
-        await conv.handle_message({"type": "tool_result", "id": message["id"], "result": result})
-        self.assertEqual(await asyncio.wait_for(pending, 2), result)
-        self.assertFalse(conv.tool_waiters)
+                def sample(*, streamer: BaseStreamer, token: int = first, **_kwargs: object) -> None:
+                    streamer.put(torch.tensor([[42]]))
+                    streamer.put(torch.tensor([[token]]))
 
-    async def test_interrupt_clears_pending_tool(self) -> None:
-        conv = Conversation(Mock(spec=WebSocket), Mock(spec=Engine))
-        conv.cancel = threading.Event()
-        pending = asyncio.create_task(
-            conv._call_tool({"name": "list_todos", "arguments": {}}, 2, conv.cancel)
-        )
-        await asyncio.wait_for(conv.out.get(), 2)
-        await conv.handle_message({"type": "interrupt"})
-        self.assertIsNone(await asyncio.wait_for(pending, 2))
-        self.assertFalse(conv.tool_waiters)
+                engine.model.generate.side_effect = sample
+                Engine.generate(engine, session, threading.Event(), deltas.append, Mock())
+                self.assertEqual(deltas, ["reply"])
+                self.assertEqual(engine.model.generate.call_count, 2 if retry else 1)
+                if retry:
+                    engine._ids.assert_called_with("<|mixed_start|>")

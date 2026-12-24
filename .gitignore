@@ -7,3 +7,4 @@ __pycache__/
 .pw-browsers/
 node_modules/
 web/dist/
+.sessions/

@@ -1,6 +1,11 @@
-import { createTools, runTool, type Timer, type ToolUI } from "./tools.ts";
 import { decodeReply, encodeFrames } from "./audio.ts";
-import { parseMessage, type ClientMessage, type ServerMessage, type Stats } from "./protocol.ts";
+import {
+  parseMessage,
+  type ClientMessage,
+  type ServerMessage,
+  type Controls,
+  type Stats,
+} from "./protocol.ts";
 
 function $(id: string): HTMLElement {
   const node = document.getElementById(id);
@@ -29,6 +34,7 @@ const orb = $("orb");
 const voiceState = $("voiceState");
 type Message = ReturnType<typeof addMsg>;
 const msgs = new Map<number, Message & { meta: HTMLSpanElement }>(); // turn -> {root, bubble, meta}
+const cards = new Map<string, HTMLElement>();
 let liveUser: Message | null = null; // the user bubble being transcribed
 
 function scrollDown() {
@@ -53,9 +59,11 @@ function fmtMs(v: number | null | undefined) {
   return v == null ? "–" : `${v} ms`;
 }
 
-const timers: Timer[] = [];
-const ui: ToolUI = {
-  renderTodos(todos) {
+type Timer = Controls["timers"][number] & { fired: boolean; ringing: boolean };
+let timers: Timer[] = [];
+
+const ui = {
+  renderTodos(todos: Controls["todos"]) {
     const ul = $("todos");
     ul.replaceChildren();
     if (!todos.length) ul.append(el("li", "muted", "Nothing yet"));
@@ -65,30 +73,31 @@ const ui: ToolUI = {
       cb.type = "checkbox";
       cb.checked = t.done;
       cb.addEventListener("change", () => {
-        toggleTodo(i);
+        send({ type: "toggle", index: i });
       });
       li.append(cb, el("span", null, t.text));
       ul.append(li);
     });
   },
-  addTimer(t) {
-    timers.push(t);
-    renderTimers();
-  },
-  setVolume(v) {
+  setVolume(v: number) {
     input("volume").valueAsNumber = v;
     $("volLabel").textContent = String(v);
     player.setVolume(v);
   },
-  setThemeMode(mode) {
-    document.documentElement.dataset.theme = mode;
-  },
-  setAccent(color) {
-    document.documentElement.style.setProperty("--accent", color);
-  },
 };
-const { tools, toggleTodo, clearDone } = createTools(ui);
-$("todoClear").addEventListener("click", clearDone);
+$("todoClear").addEventListener("click", () => {
+  send({ type: "clear" });
+});
+
+function restoreControls(s: Controls) {
+  ui.renderTodos(s.todos);
+  ui.setVolume(s.volume);
+  document.documentElement.dataset.theme = s.mode;
+  if (CSS.supports("color", s.accent)) document.documentElement.style.setProperty("--accent", s.accent);
+  const existing = new Map(timers.map((t) => [t.id, t]));
+  timers = s.timers.map((t) => existing.get(t.id) ?? { ...t, fired: Date.now() >= t.endsAt, ringing: false });
+  renderTimers();
+}
 
 function renderTimers() {
   const ul = $("timers");
@@ -189,17 +198,30 @@ let ws: WebSocket | undefined;
 let currentTurn = 0;
 let retry = 0;
 
+const sessionKey = sessionStorage.getItem("lfm.session") ?? crypto.randomUUID();
+sessionStorage.setItem("lfm.session", sessionKey);
+let ready = false;
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = new WebSocket(`${proto}://${location.host}/ws`, "lfm." + sessionKey);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
-    retry = 0;
+    send({ type: "zone", zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
     currentTurn = 0;
     player.dropBelow = 0;
     msgs.clear();
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
+    ready = false;
+    player.stop(currentTurn);
+    vad.speaking = false;
+    vad.out = [];
+    vad.preroll = [];
+    if (event.code === 4001) {
+      sessionStorage.removeItem("lfm.session");
+      setConn("Session moved · reload for a new chat", "pill-err");
+      return;
+    }
     setConn("disconnected", "pill-err");
     setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
   };
@@ -209,7 +231,7 @@ function connect() {
         const { turn, samples } = decodeReply(ev.data);
         player.push(turn, samples);
       } else if (typeof ev.data === "string") {
-        handle(parseMessage(ev.data)).catch(reportError);
+        handle(parseMessage(ev.data));
       }
     } catch (error) {
       reportError(error);
@@ -238,9 +260,29 @@ function assistantMsg(turn: number) {
   return msg;
 }
 
-async function handle(m: ServerMessage) {
+function handle(m: ServerMessage) {
   switch (m.type) {
+    case "controls":
+      restoreControls(m.state);
+      break;
+    case "history":
+      log.querySelectorAll(".msg,.meta,.tool").forEach((n) => {
+        n.remove();
+      });
+      cards.clear();
+      msgs.clear();
+      liveUser = null;
+      for (const item of m.items) {
+        if (item.role === "tool") log.append(el("div", "tool", item.text));
+        else addMsg(item.role, item.text);
+      }
+      log.scrollTop = log.scrollHeight;
+      break;
     case "ready":
+      ready = true;
+      retry = 0;
+      input("voiceOut").checked = m.voice;
+      setOrb(mic ? "listening" : "idle", mic ? "Listening…" : "Mic off");
       setConn(m.voice ? "ready · voice" : "ready · text-only", "pill-on");
       setCtx(m.context_tokens, m.max_context);
       break;
@@ -277,31 +319,31 @@ async function handle(m: ServerMessage) {
       break;
     case "tool_call": {
       const msg = assistantMsg(m.turn);
-      if (m.server) {
-        // resolved on the server (general-knowledge routing); show it quietly
-        const chip = el("div", "tool quiet");
-        chip.append(
-          el(
-            "span",
-            "name",
-            `🧠 ${m.name}${typeof m.arguments.topic === "string" ? ` · ${m.arguments.topic}` : ""}`,
-          ),
-        );
-        msg.root.insertBefore(chip, msg.bubble);
-        break;
+      const quiet = m.name === "answer_from_knowledge";
+      const chip = el("div", quiet ? "tool quiet" : "tool");
+      chip.append(
+        el("span", "name", quiet ? "🧠 " + m.name : "⚙ " + m.name + "(" + JSON.stringify(m.arguments) + ")"),
+      );
+      if (!quiet) {
+        chip.classList.add("pending");
+        cards.set(m.id, chip);
       }
-      const card = el("div", "tool pending");
-      const output = el("span", "res");
-      card.append(el("span", "name", `⚙ ${m.name}(${JSON.stringify(m.arguments)})`), output);
-      msg.root.insertBefore(card, msg.bubble);
+      msg.root.insertBefore(chip, msg.bubble);
       scrollDown();
-      const result = await runTool(tools, m.name, m.arguments);
-      card.classList.remove("pending");
-      output.textContent = `→ ${JSON.stringify(result)}`;
-      send({ type: "tool_result", id: m.id, result });
+      break;
+    }
+    case "tool_result": {
+      const card = cards.get(m.id);
+      if (card) {
+        card.classList.remove("pending");
+        card.append(el("span", "res", "→ " + m.text));
+        cards.delete(m.id);
+      }
       break;
     }
     case "turn_end": {
+      for (const card of cards.values()) card.classList.remove("pending");
+      cards.clear();
       const msg = assistantMsg(m.turn);
       if (!msg.bubble.textContent && m.text) msg.bubble.textContent = m.text;
       if (!msg.bubble.textContent && msg.root.querySelector(".tool")) msg.bubble.remove();
@@ -440,6 +482,7 @@ function endSpeech() {
 }
 
 function onFrame(frame: Float32Array) {
+  if (!ready) return;
   let sum = 0;
   for (const sample of frame) sum += sample * sample;
   const rms = Math.sqrt(sum / frame.length);
@@ -530,7 +573,7 @@ function interrupt() {
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
   const text = input("textIn").value.trim();
-  if (!text) return;
+  if (!text || !ready) return;
   player.ensure().ctx.resume().catch(reportError);
   player.stop(currentTurn);
   addMsg("user", text, "⌨ typed");
@@ -539,6 +582,7 @@ $("composer").addEventListener("submit", (e) => {
 });
 input("volume").addEventListener("input", () => {
   ui.setVolume(input("volume").valueAsNumber);
+  send({ type: "volume", value: input("volume").valueAsNumber });
 });
 input("silence").addEventListener("input", () => {
   $("silLabel").textContent = `${input("silence").value}ms`;

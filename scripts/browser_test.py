@@ -1,7 +1,7 @@
 """Drive the real web UI in headless Chromium with a WAV file as the microphone.
 
 Exercises the whole browser path: AudioWorklet capture + resampling, VAD, WebSocket streaming, live captions,
-browser-side tool execution, streamed 24 kHz playback. Saves screenshots to out/.
+agent tool execution, streamed 24 kHz playback. Saves screenshots to out/.
 
     PLAYWRIGHT_BROWSERS_PATH=.pw-browsers uv run --locked python scripts/browser_test.py out/fake_mic.wav
 """

@@ -47,6 +47,7 @@ class BrowserTests(IsolatedAsyncioTestCase):
             await page.route_web_socket("**/ws", attach)
             await page.goto(self.origin)
             socket: WebSocketRoute = await asyncio.wait_for(connected, 5)
+            self.assertEqual(json.loads(await asyncio.wait_for(incoming.get(), 5))["type"], "zone")
             socket.send(json.dumps(WIRE["ready"]))
             await expect(page.locator("#conn")).to_have_text("ready · text-only")
             await page.fill("#textIn", "Hello")
@@ -66,14 +67,30 @@ class BrowserTests(IsolatedAsyncioTestCase):
                     }
                 )
             )
-            reply = json.loads(await asyncio.wait_for(incoming.get(), 5))
-            self.assertEqual(
-                reply, {"type": "tool_result", "id": "todo1", "result": {"ok": True, "count": 1}}
-            )
+            socket.send(json.dumps({"type": "tool_result", "id": "todo1", "text": "added"}))
+            await expect(page.locator(".tool .res")).to_have_text("→ added")
+            state = {
+                "mode": "light",
+                "volume": 45,
+                "accent": "teal",
+                "todos": [{"text": "Check mic", "done": False}],
+                "timers": [],
+            }
+            socket.send(json.dumps({"type": "controls", "state": state}))
+            await expect(page.locator("#volume")).to_have_value("45")
+            await expect(page.locator("#voiceOut")).not_to_be_checked()
             await expect(page.locator("#todos")).to_have_text("Check mic")
             socket.send(json.dumps(WIRE["text"]))
             socket.send(json.dumps(WIRE["turnEnd"]))
             await expect(page.locator(".assistant .bubble")).to_have_text("Hello")
+            history = {
+                "type": "history",
+                "items": [{"role": "user", "text": "Hi"}, {"role": "assistant", "text": "Recovered"}],
+            }
+            for _ in range(2):
+                socket.send(json.dumps(history))
+            await expect(page.locator(".assistant .bubble")).to_have_text("Recovered")
+            await expect(page.locator(".user .bubble")).to_have_text("Hi")
             await page.check('input[value="ptt"]')
             await page.click("#micBtn")
             await expect(page.locator("#micBtn")).to_have_text("Stop mic")

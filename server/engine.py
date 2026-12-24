@@ -71,6 +71,10 @@ def visible_text(text: str) -> str:
     return text
 
 
+class VoicePrefixRequiredError(Exception):
+    """The first sample after transcript replay would start a silent reply."""
+
+
 class GenerationCancelledError(Exception):
     pass
 
@@ -80,6 +84,7 @@ class Session:
     cache: DynamicCache
     voice: bool = True
     length: int = 0
+    restored: bool = False
     pending: str = ""  # text to feed before the next segment (closes the previous turn)
     # streaming user audio
     feat_cache: object = None
@@ -126,6 +131,10 @@ class Engine:
         self.cfg = self.model.config
         self.embed = self.model.get_input_embeddings()
         self.lm = self.model.model.language_model
+        self.voice_starts = {
+            self.tok.convert_tokens_to_ids(token)
+            for token in ("<tool_call>", "<|mixed_start|>", "<|audio_start|>")
+        }
         self.im_end = self.tok.convert_tokens_to_ids("<|im_end|>")
         self.asr_chunk_frames = 8 * self.cfg.interleaved_n_audio  # 96 mel frames = 0.96 s
         self.asr_prompt = self._ids(
@@ -253,6 +262,20 @@ class Engine:
     def add_user_text(self, s: Session, text: str) -> None:
         self._feed_text(s, f"<|im_start|>user\n{text}<|im_end|>\n")
 
+    def restore(self, s: Session, history: list[dict[str, str]]) -> None:
+        """Prefill committed text and tool history without generating or executing anything."""
+        chunks = []
+        for message in history:
+            role = message["role"]
+            if role not in ("user", "assistant", "tool"):
+                raise ValueError("Unexpected history role")
+            body = message["text"]
+            if role == "tool":
+                body = f"<tool_response>\n{body}\n</tool_response>"
+            chunks.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
+        self._feed_text(s, "".join(chunks))
+        s.restored = bool(history)
+
     def add_tool_results(self, s: Session, results: list) -> None:
         body = "\n".join(json.dumps(r, ensure_ascii=False) for r in results)
         self._feed_text(s, f"<|im_start|>tool\n<tool_response>\n{body}\n</tool_response><|im_end|>\n")
@@ -284,9 +307,16 @@ class Engine:
         emitted = ""  # visible text already sent
         audio = _AudioStream(self, on_audio, t0)
 
+        check_mode = s.restored and s.voice
+
         def put_text(value: torch.Tensor) -> None:
             nonlocal emitted, first_text
             tid = int(value.reshape(-1)[0])
+            # LFM streams a sample before decoding it into the caller's cache. A replay
+            # with text-only history can bias the model toward a silent answer. Leave
+            # native tool selection alone and replace only a plain-text start.
+            if check_mode and not token_ids and tid not in self.voice_starts:
+                raise VoicePrefixRequiredError
             token_ids.append(tid)
             if first_text is None:
                 first_text = time.perf_counter() - t0
@@ -296,11 +326,11 @@ class Engine:
                 emitted = text
 
         kwargs = dict(SPEECH_SAMPLING) if s.voice else {"suppress_mixed": True, "suppress_audio_out": True}
-        reason = "stop"
-        try:
+
+        def decode(prefix: torch.Tensor) -> None:
             self.model.generate(
-                input_ids=ids,
-                attention_mask=self._mask(s.length + ids.shape[1]),
+                input_ids=prefix,
+                attention_mask=self._mask(s.length + prefix.shape[1]),
                 past_key_values=s.cache,
                 max_new_tokens=max_new_tokens,
                 streamer=_Streamer(put_text, cancel, skip_first=True),
@@ -308,6 +338,15 @@ class Engine:
                 return_dict_in_generate=True,
                 **kwargs,
             )
+
+        reason = "stop"
+        try:
+            try:
+                decode(ids)
+            except VoicePrefixRequiredError:
+                check_mode = False
+                self._sync_length(s)
+                decode(self._ids("<|mixed_start|>"))
         except GenerationCancelledError:
             reason = "interrupted"
         finally:

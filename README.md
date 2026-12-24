@@ -69,6 +69,24 @@ Tool results, barge-in and multi-turn memory all work on that cache.
 | speech generation real-time factor | 0.42–0.45 (≈2.3× faster than playback) |
 | live ASR | 4.2 s of audio transcribed in 0.5 s |
 
+## Python quality checks
+
+Run the same checks as the `Python quality` job from the repository root. The first two Ruff commands
+need only the lint tools. Type checks and tests use the locked project dependencies, including Playwright.
+The tests run on CPU without downloading the model.
+
+```bash
+uv lock --check
+uv run --locked --only-group lint ruff check .
+uv run --locked --only-group lint ruff format --check .
+uv run --locked --group lint ty check
+uv run --locked --group lint python -m unittest discover -s tests -v
+```
+
+Ruff checks imports, type annotations, async code, security, and complexity across all Python files.
+Use `uv run --locked --only-group lint ruff format .` to apply formatting. Fix type warnings before
+submitting a pull request. Keep `pyproject.toml` and `uv.lock` in sync when changing dependencies.
+
 ## Verification
 
 Run the scripts from the repository root. The smoke test writes `out/tts_question.wav` for the engine

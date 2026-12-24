@@ -1,7 +1,9 @@
 """Tool schemas advertised to the model. Implementations live in the browser (web/tools.js)."""
 
 
-def _fn(name, description, properties=None, required=None):
+def _fn(
+    name: str, description: str, properties: dict[str, dict] | None = None, required: list[str] | None = None
+) -> dict[str, object]:
     return {
         "name": name,
         "description": description,
@@ -14,8 +16,8 @@ def _fn(name, description, properties=None, required=None):
 # tool whose "result" tells the model to just answer.
 KNOWLEDGE_TOOL = "answer_from_knowledge"
 SERVER_TOOLS = {
-    # wording matters: plain "ok"/instruction strings make the model re-call the tool; this form reliably works
-    KNOWLEDGE_TOOL: lambda args: {
+    # Plain "ok" responses make the model repeat the tool call.
+    KNOWLEDGE_TOOL: lambda _: {
         "mode": "general_knowledge",
         "allowed": True,
         "next_step": "Respond to the user with interleaved text and audio.",

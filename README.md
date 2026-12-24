@@ -15,10 +15,14 @@ and make sure OpenSSL is available. From the repository root, run
 ./run.sh
 ```
 
-The launcher uses `uv run --locked --no-dev` to create a Python 3.12 environment in `.venv/` and install
+The launcher uses `uv run --locked --no-dev` to create a Python 3.13 environment in `.venv/` and install
 the runtime dependencies from `uv.lock`. The Linux ARM64 PyTorch wheel on PyPI includes CUDA 13 support.
 To install dependencies ahead of time, run `uv sync --locked --no-dev`. The first launch generates a
 self-signed certificate in `certs/` and downloads the model if needed.
+
+If you previously ran the demo with Python 3.12, stop the server before upgrading. On the next launch,
+uv recreates the project's `.venv/` with Python 3.13. Packages installed manually in the old environment
+will need to be reinstalled.
 
 Open `https://<spark-ip>:8766` and accept the self-signed certificate. Browsers only allow the microphone
 over HTTPS or `localhost`. Click **Start mic** and talk. You can also type.
@@ -135,6 +139,3 @@ uv run --locked python scripts/browser_test.py out/fake_mic.wav
 5. The causal-conv1d CUDA kernel isn't available for sm_121, so transformers falls back to PyTorch. Real-time
    performance is still comfortable. `torch.compile`/CUDA graphs around the decode step would be the next speedup.
 6. One GPU worker thread serves every connection. Two simultaneous users would share it, taking turns job by job.
-7. On the Spark, `uv pip check` flags `nvidia-cusparselt-cu13==0.8.1` because its ARM64 wheel uses
-   `sbsa` in its internal platform tag. uv may reinstall it on each run. PyTorch detected cuSPARSELt
-   and the model loaded on the GB10 with this wheel.

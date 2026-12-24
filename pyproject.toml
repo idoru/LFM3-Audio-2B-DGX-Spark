@@ -5,7 +5,7 @@ description = "Live voice chat with LFM3-Audio-2B on NVIDIA DGX Spark"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "accelerate==1.16.0",
-    "fastapi==0.168.3",
+    "fastapi==0.168.4",
     "librosa==1.1.0",
     "numpy==2.5.5",
     "soundfile==0.14.0",

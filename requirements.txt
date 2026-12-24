@@ -7,7 +7,7 @@ accelerate==1.16.0
 librosa==1.0.1
 soundfile==0.14.0
 numpy==2.5.5
-fastapi==0.167.0
+fastapi==0.168.3
 uvicorn[standard]==0.58.0
 # test tooling
 websockets==17.4

@@ -2,6 +2,11 @@
 # Launch the LFM3-Audio-2B live demo (HTTPS so browsers allow the microphone off-localhost).
 set -euo pipefail
 cd "$(dirname "$0")"
+# Compile the browser modules with the locked local compiler.
+if [[ ! -x node_modules/.bin/tsc || package-lock.json -nt node_modules/.package-lock.json ]]; then
+  npm ci --include=dev --ignore-scripts
+fi
+npm run build
 export HF_MODULES_CACHE="${HF_MODULES_CACHE:-$PWD/.hf_modules}"
 if [[ ! -f certs/cert.pem ]]; then
   mkdir -p certs

@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "frontend",
+    "outDir": "web/dist",
+    "types": [],
+    "noEmit": false
+  },
+  "include": ["frontend/**/*.ts"]
+}

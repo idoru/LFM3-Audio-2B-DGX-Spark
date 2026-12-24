@@ -9,13 +9,14 @@ and live streaming audio. A web demo does hands-free voice chat and runs tool ca
 ## Run it
 
 On a DGX Spark with a CUDA 13 driver, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and make sure OpenSSL is available. From the repository root, run
+plus Node.js 24 or newer with npm. Make sure OpenSSL is available. From the repository root, run
 
 ```bash
 ./run.sh
 ```
 
-The launcher uses `uv run --locked --no-dev` to create a Python 3.13 environment in `.venv/` and install
+The launcher installs the locked npm tools when needed and compiles the browser modules to `web/dist/`.
+It uses `uv run --locked --no-dev` to create a Python 3.13 environment in `.venv/` and install
 the runtime dependencies from `uv.lock`. The Linux ARM64 PyTorch wheel on PyPI includes CUDA 13 support.
 To install dependencies ahead of time, run `uv sync --locked --no-dev`. The first launch generates a
 self-signed certificate in `certs/` and downloads the model if needed.
@@ -32,7 +33,7 @@ over HTTPS or `localhost`. Click **Start mic** and talk. You can also type.
 - **Barge-in:** off by default, because speaker echo would interrupt the assistant. Turn it on with headphones. **Stop**/<kbd>Esc</kbd> always works.
 - **Spoken replies** toggle: off switches to a text-only session that still has tools.
 
-### Example tools (executed in the browser, `web/tools.js`)
+### Example tools (executed in the browser, `frontend/tools.ts`)
 | tool | what it does |
 |---|---|
 | `get_weather(city)` | live weather via Open-Meteo, fetched by the browser |
@@ -90,6 +91,29 @@ uv run --locked --group lint python -m unittest discover -s tests -v
 Ruff checks imports, type annotations, async code, security, and complexity across all Python files.
 Use `uv run --locked --only-group lint ruff format .` to apply formatting. Fix type warnings before
 submitting a pull request. Keep `pyproject.toml` and `uv.lock` in sync when changing dependencies.
+
+## TypeScript quality checks
+
+Edit the TypeScript sources in `frontend/`. The app uses DOM APIs and an AudioWorklet, with no browser
+framework. The compiler writes native ES modules to `web/dist/`, which FastAPI serves under
+`/static/dist/`. Run `npm run build` after edits or before starting `server.app` directly.
+
+```bash
+npm ci --ignore-scripts
+npm run check
+```
+
+The `TypeScript quality` job checks strict types, runs type-aware ESLint with zero warnings allowed,
+checks formatting, builds the browser modules, and runs the Node tests. Both languages check the same
+messages and PCM bytes in `tests/protocol.json`.
+
+To verify the compiled client in Chromium, run the following after building. The test uses a fake
+microphone and a simulated WebSocket peer, so it needs no model, GPU, or running demo.
+
+```bash
+uv run --locked --only-group dev playwright install --only-shell chromium
+uv run --locked --only-group dev python -m unittest discover -s tests -p browser_smoke.py -v
+```
 
 ## Verification
 

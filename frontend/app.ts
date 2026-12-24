@@ -1,26 +1,42 @@
-import { createTools, runTool } from "/static/tools.js";
+import { createTools, runTool, type Timer, type ToolUI } from "./tools.ts";
+import { decodeReply, encodeFrames } from "./audio.ts";
+import { parseMessage, type ClientMessage, type ServerMessage, type Stats } from "./protocol.ts";
 
-const $ = (id) => document.getElementById(id);
-const el = (tag, cls, text) => {
+function $(id: string): HTMLElement {
+  const node = document.getElementById(id);
+  if (!node) throw new Error("Missing #" + id);
+  return node;
+}
+function input(id: string): HTMLInputElement {
+  const node = $(id);
+  if (!(node instanceof HTMLInputElement)) throw new Error("Expected input #" + id);
+  return node;
+}
+
+function reportError(error: unknown): void {
+  alertBox(error instanceof Error ? error.message : "Unexpected browser error");
+}
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string | null, text?: string) {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
   if (text != null) n.textContent = text;
   return n;
-};
+}
 
 // ------------------------------------------------------------------ UI helpers
 const log = $("log");
 const orb = $("orb");
 const voiceState = $("voiceState");
-const msgs = new Map(); // turn -> {root, bubble, meta}
-let liveUser = null; // the user bubble being transcribed
+type Message = ReturnType<typeof addMsg>;
+const msgs = new Map<number, Message & { meta: HTMLSpanElement }>(); // turn -> {root, bubble, meta}
+let liveUser: Message | null = null; // the user bubble being transcribed
 
 function scrollDown() {
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 160;
   if (nearBottom) log.scrollTop = log.scrollHeight;
 }
-function addMsg(role, text = "", via = null) {
-  $("empty")?.remove();
+function addMsg(role: "user" | "assistant", text = "", via?: string) {
+  document.getElementById("empty")?.remove();
   const root = el("div", `msg ${role}`);
   const bubble = el("div", "bubble", text);
   root.append(bubble);
@@ -29,13 +45,16 @@ function addMsg(role, text = "", via = null) {
   log.scrollTop = log.scrollHeight;
   return { root, bubble };
 }
-function setOrb(state, label) {
+function setOrb(state: "speaking" | "hearing" | "thinking" | "listening" | "idle", label: string) {
   orb.dataset.state = state;
   voiceState.textContent = label;
 }
-function fmtMs(v) { return v == null ? "–" : `${v} ms`; }
+function fmtMs(v: number | null | undefined) {
+  return v == null ? "–" : `${v} ms`;
+}
 
-const ui = {
+const timers: Timer[] = [];
+const ui: ToolUI = {
   renderTodos(todos) {
     const ul = $("todos");
     ul.replaceChildren();
@@ -45,20 +64,21 @@ const ui = {
       const cb = el("input");
       cb.type = "checkbox";
       cb.checked = t.done;
-      cb.addEventListener("change", () => ui.onTodoToggle(i));
+      cb.addEventListener("change", () => {
+        toggleTodo(i);
+      });
       li.append(cb, el("span", null, t.text));
       ul.append(li);
     });
   },
-  timers: [],
   addTimer(t) {
-    ui.timers.push(t);
+    timers.push(t);
     renderTimers();
   },
   setVolume(v) {
-    $("volume").value = v;
-    $("volLabel").textContent = v;
-    if (player.gain) player.gain.gain.value = v / 100;
+    input("volume").valueAsNumber = v;
+    $("volLabel").textContent = String(v);
+    player.setVolume(v);
   },
   setThemeMode(mode) {
     document.documentElement.dataset.theme = mode;
@@ -67,14 +87,14 @@ const ui = {
     document.documentElement.style.setProperty("--accent", color);
   },
 };
-$("todoClear").addEventListener("click", () => ui.onTodoClear());
-const tools = createTools(ui);
+const { tools, toggleTodo, clearDone } = createTools(ui);
+$("todoClear").addEventListener("click", clearDone);
 
 function renderTimers() {
   const ul = $("timers");
   ul.replaceChildren();
-  if (!ui.timers.length) ul.append(el("li", "muted", "No timers"));
-  for (const t of ui.timers) {
+  if (!timers.length) ul.append(el("li", "muted", "No timers"));
+  for (const t of timers) {
     const left = Math.max(0, Math.round((t.endsAt - Date.now()) / 1000));
     const li = el("li", "timer" + (t.fired ? " finished" : "") + (t.ringing ? " ringing" : ""));
     const mm = String(Math.floor(left / 60)).padStart(2, "0");
@@ -84,58 +104,73 @@ function renderTimers() {
   }
 }
 setInterval(() => {
-  for (const t of ui.timers) {
+  for (const t of timers) {
     if (!t.fired && Date.now() >= t.endsAt) {
       t.fired = t.ringing = true;
       chime();
-      setTimeout(() => { t.ringing = false; }, 4000);
+      setTimeout(() => {
+        t.ringing = false;
+      }, 4000);
     }
   }
-  if (ui.timers.length) renderTimers();
+  if (timers.length) renderTimers();
 }, 250);
 
 // ------------------------------------------------------------------ playback (24 kHz)
-const player = {
-  ctx: null, gain: null, analyser: null, nextTime: 0, sources: new Set(), dropBelow: 0,
+class Player {
+  private graph: { ctx: AudioContext; gain: GainNode; analyser: AnalyserNode } | undefined;
+  private nextTime = 0;
+  private readonly sources = new Set<AudioBufferSourceNode>();
+  dropBelow = 0;
+
   ensure() {
-    if (this.ctx) return;
-    this.ctx = new AudioContext({ sampleRate: 24000 });
-    this.gain = this.ctx.createGain();
-    this.gain.gain.value = Number($("volume").value) / 100;
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 512;
-    this.gain.connect(this.analyser).connect(this.ctx.destination);
-  },
+    if (this.graph) return this.graph;
+    const ctx = new AudioContext({ sampleRate: 24000 });
+    const gain = ctx.createGain();
+    gain.gain.value = input("volume").valueAsNumber / 100;
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    gain.connect(analyser).connect(ctx.destination);
+    this.graph = { ctx, gain, analyser };
+    return this.graph;
+  }
+
+  get analyser() {
+    return this.graph?.analyser;
+  }
+  setVolume(volume: number) {
+    if (this.graph) this.graph.gain.gain.value = volume / 100;
+  }
   playing() {
-    return this.ctx && this.ctx.currentTime < this.nextTime - 0.02;
-  },
-  push(turn, pcm16) {
+    return this.graph !== undefined && this.graph.ctx.currentTime < this.nextTime - 0.02;
+  }
+  push(turn: number, samples: Float32Array<ArrayBuffer>) {
     if (turn <= this.dropBelow) return;
-    this.ensure();
-    const f = new Float32Array(pcm16.length);
-    for (let i = 0; i < pcm16.length; i++) f[i] = pcm16[i] / 32768;
-    const buf = this.ctx.createBuffer(1, f.length, 24000);
-    buf.copyToChannel(f, 0);
-    const src = this.ctx.createBufferSource();
+    const { ctx, gain } = this.ensure();
+    const buf = ctx.createBuffer(1, samples.length, 24000);
+    buf.copyToChannel(samples, 0);
+    const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(this.gain);
-    const start = Math.max(this.nextTime, this.ctx.currentTime + 0.12);
+    src.connect(gain);
+    const start = Math.max(this.nextTime, ctx.currentTime + 0.12);
     src.start(start);
     this.nextTime = start + buf.duration;
     this.sources.add(src);
-    src.onended = () => this.sources.delete(src);
-  },
-  stop(turn) {
+    src.onended = () => {
+      this.sources.delete(src);
+    };
+  }
+  stop(turn: number) {
     this.dropBelow = Math.max(this.dropBelow, turn);
-    for (const s of this.sources) { try { s.stop(); } catch { /* already stopped */ } }
+    for (const source of this.sources) source.stop();
     this.sources.clear();
-    if (this.ctx) this.nextTime = this.ctx.currentTime;
-  },
-};
+    if (this.graph) this.nextTime = this.graph.ctx.currentTime;
+  }
+}
+const player = new Player();
 
 function chime() {
-  player.ensure();
-  const ctx = player.ctx;
+  const { ctx } = player.ensure();
   [880, 1320, 880].forEach((hz, i) => {
     const o = ctx.createOscillator();
     const g = ctx.createGain();
@@ -150,67 +185,79 @@ function chime() {
 }
 
 // ------------------------------------------------------------------ websocket
-let ws = null;
+let ws: WebSocket | undefined;
 let currentTurn = 0;
-let awaitingReply = false;
 let retry = 0;
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { retry = 0; };
+  ws.onopen = () => {
+    retry = 0;
+    currentTurn = 0;
+    player.dropBelow = 0;
+    msgs.clear();
+  };
   ws.onclose = () => {
     setConn("disconnected", "pill-err");
     setTimeout(connect, Math.min(5000, 500 * 2 ** retry++));
   };
-  ws.onmessage = (ev) => {
-    if (ev.data instanceof ArrayBuffer) {
-      const turn = new DataView(ev.data).getUint32(0, true);
-      player.push(turn, new Int16Array(ev.data, 4));
-      return;
+  ws.onmessage = (ev: MessageEvent<unknown>) => {
+    try {
+      if (ev.data instanceof ArrayBuffer) {
+        const { turn, samples } = decodeReply(ev.data);
+        player.push(turn, samples);
+      } else if (typeof ev.data === "string") {
+        handle(parseMessage(ev.data)).catch(reportError);
+      }
+    } catch (error) {
+      reportError(error);
     }
-    handle(JSON.parse(ev.data));
   };
 }
-function send(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(typeof obj === "string" || obj instanceof ArrayBuffer ? obj : JSON.stringify(obj));
+function send(obj: ClientMessage | ArrayBuffer) {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(obj instanceof ArrayBuffer ? obj : JSON.stringify(obj));
 }
-function setConn(text, cls) {
+function setConn(text: string, cls: string) {
   const c = $("conn");
   c.textContent = text;
   c.className = `pill ${cls}`;
 }
-function setCtx(n, max = 30000) {
+function setCtx(n: number, max = 30000) {
   $("ctxFill").style.width = `${Math.min(100, (100 * n) / max)}%`;
   $("ctxLabel").textContent = `${(n / 1000).toFixed(1)}k / ${max / 1000}k`;
 }
 
-function assistantMsg(turn) {
-  if (!msgs.has(turn)) {
-    const m = addMsg("assistant");
-    m.meta = el("span", "meta");
-    m.root.append(m.meta);
-    msgs.set(turn, m);
-  }
-  return msgs.get(turn);
+function assistantMsg(turn: number) {
+  const existing = msgs.get(turn);
+  if (existing) return existing;
+  const msg = { ...addMsg("assistant"), meta: el("span", "meta") };
+  msg.root.append(msg.meta);
+  msgs.set(turn, msg);
+  return msg;
 }
 
-async function handle(m) {
+async function handle(m: ServerMessage) {
   switch (m.type) {
     case "ready":
       setConn(m.voice ? "ready · voice" : "ready · text-only", "pill-on");
       setCtx(m.context_tokens, m.max_context);
       break;
     case "asr": {
-      if (m.cancelled) { liveUser?.root.remove(); liveUser = null; break; }
-      if (!liveUser) liveUser = addMsg("user", "", "🎙 live transcript");
+      if (m.cancelled) {
+        liveUser?.root.remove();
+        liveUser = null;
+        break;
+      }
+      liveUser ??= addMsg("user", "", "🎙 live transcript");
       liveUser.root.classList.add("live");
       if (m.text) liveUser.bubble.textContent += m.text;
       if (m.final) {
-        liveUser.bubble.textContent = (m.full || liveUser.bubble.textContent).trim() || "(unclear audio)";
+        liveUser.bubble.textContent = (m.full ?? liveUser.bubble.textContent).trim() || "(unclear audio)";
         liveUser.root.classList.remove("live");
-        liveUser.root.querySelector(".via").textContent = `🎙 ${m.audio_s}s of speech`;
+        const via = liveUser.root.querySelector(".via");
+        if (via) via.textContent = `🎙 ${m.audio_s ?? 0}s of speech`;
         liveUser = null;
       }
       scrollDown();
@@ -226,32 +273,40 @@ async function handle(m) {
       assistantMsg(m.turn).bubble.textContent += m.delta;
       scrollDown();
       break;
+    case "tool_round":
+      break;
     case "tool_call": {
       const msg = assistantMsg(m.turn);
       if (m.server) {
         // resolved on the server (general-knowledge routing); show it quietly
         const chip = el("div", "tool quiet");
-        chip.append(el("span", "name", `🧠 ${m.name}${m.arguments.topic ? ` · ${m.arguments.topic}` : ""}`));
+        chip.append(
+          el(
+            "span",
+            "name",
+            `🧠 ${m.name}${typeof m.arguments.topic === "string" ? ` · ${m.arguments.topic}` : ""}`,
+          ),
+        );
         msg.root.insertBefore(chip, msg.bubble);
         break;
       }
       const card = el("div", "tool pending");
-      card.append(el("span", "name", `⚙ ${m.name}(${JSON.stringify(m.arguments)})`), el("span", "res"));
+      const output = el("span", "res");
+      card.append(el("span", "name", `⚙ ${m.name}(${JSON.stringify(m.arguments)})`), output);
       msg.root.insertBefore(card, msg.bubble);
       scrollDown();
       const result = await runTool(tools, m.name, m.arguments);
       card.classList.remove("pending");
-      card.querySelector(".res").textContent = `→ ${JSON.stringify(result)}`;
+      output.textContent = `→ ${JSON.stringify(result)}`;
       send({ type: "tool_result", id: m.id, result });
       break;
     }
     case "turn_end": {
-      awaitingReply = false;
       const msg = assistantMsg(m.turn);
       if (!msg.bubble.textContent && m.text) msg.bubble.textContent = m.text;
       if (!msg.bubble.textContent && msg.root.querySelector(".tool")) msg.bubble.remove();
       if (m.reason === "interrupted") msg.root.classList.add("interrupted");
-      const s = m.stats || {};
+      const s = m.stats;
       const parts = [];
       if (s.finalize_ms != null) parts.push(`eos→prefill ${s.finalize_ms}ms`);
       if (s.ttft_ms != null) parts.push(`TTFT ${s.ttft_ms}ms`);
@@ -273,10 +328,10 @@ async function handle(m) {
   }
 }
 
-function showStats(s) {
+function showStats(s: Stats) {
   const dl = $("lastStats");
   dl.replaceChildren();
-  const rows = [
+  const rows: [string, number | string][] = [
     ["end-of-speech → prefill done", s.finalize_ms != null ? `${s.finalize_ms} ms` : "–"],
     ["time to first token", fmtMs(s.ttft_ms)],
     ["time to first audio", fmtMs(s.ttfa_ms)],
@@ -288,32 +343,46 @@ function showStats(s) {
 }
 
 // ------------------------------------------------------------------ microphone + VAD
-const mic = { ctx: null, stream: null, node: null, on: false };
+let mic: { ctx: AudioContext; stream: MediaStream; node: AudioWorkletNode } | undefined;
 const vad = {
-  speaking: false, noise: 0.004, hot: 0, quiet: 0, voicedMs: 0, startedAt: 0, preroll: [], out: [],
+  speaking: false,
+  noise: 0.004,
+  hot: 0,
+  quiet: 0,
+  voicedMs: 0,
+  startedAt: 0,
+  preroll: new Array<Float32Array>(),
+  out: new Array<Float32Array>(),
 };
 let pttDown = false;
-const mode = () => document.querySelector('input[name="mode"]:checked').value;
+const mode = () => document.querySelector<HTMLInputElement>('input[name="mode"]:checked')?.value;
 
 async function startMic() {
   if (!window.isSecureContext) {
     alertBox("The microphone needs HTTPS (or http://localhost). Start the server with --ssl-cert/--ssl-key.");
     return;
   }
-  mic.stream = await navigator.mediaDevices.getUserMedia({
+  const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
   });
-  mic.ctx = new AudioContext();
-  await mic.ctx.audioWorklet.addModule("/static/mic-worklet.js");
-  const src = mic.ctx.createMediaStreamSource(mic.stream);
-  mic.node = new AudioWorkletNode(mic.ctx, "mic-processor");
-  const sink = mic.ctx.createGain();
-  sink.gain.value = 0;
-  src.connect(mic.node).connect(sink).connect(mic.ctx.destination);
-  mic.node.port.onmessage = (e) => onFrame(e.data);
-  mic.on = true;
-  player.ensure();
-  player.ctx.resume();
+  const ctx = new AudioContext();
+  try {
+    await ctx.audioWorklet.addModule(new URL("./mic-worklet.js", import.meta.url));
+    const source = ctx.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(ctx, "mic-processor");
+    const sink = ctx.createGain();
+    sink.gain.value = 0;
+    source.connect(node).connect(sink).connect(ctx.destination);
+    await player.ensure().ctx.resume();
+    node.port.onmessage = (event: MessageEvent<unknown>) => {
+      if (event.data instanceof Float32Array) onFrame(event.data);
+    };
+    mic = { ctx, stream, node };
+  } catch (error) {
+    for (const track of stream.getTracks()) track.stop();
+    await ctx.close();
+    throw error;
+  }
   $("micBtn").textContent = "Stop mic";
   $("micBtn").classList.add("live");
   setOrb("listening", mode() === "vad" ? "Listening…" : "Hold Space to talk");
@@ -321,29 +390,28 @@ async function startMic() {
 
 function stopMic() {
   if (vad.speaking) endSpeech();
-  mic.stream?.getTracks().forEach((t) => t.stop());
-  mic.ctx?.close();
-  mic.on = false;
+  if (!mic) return;
+  mic.node.port.close();
+  for (const track of mic.stream.getTracks()) track.stop();
+  mic.ctx.close().catch(reportError);
+  mic = undefined;
+  pttDown = false;
+  vad.preroll.length = 0;
+  vad.hot = 0;
   $("micBtn").textContent = "Start mic";
   $("micBtn").classList.remove("live");
   setOrb("idle", "Mic off");
 }
 
-function alertBox(text) {
+function alertBox(text: string) {
   log.append(el("div", "meta", `⚠ ${text}`));
   log.scrollTop = log.scrollHeight;
 }
 
 function flushOut() {
   if (!vad.out.length) return;
-  const n = vad.out.reduce((a, f) => a + f.length, 0);
-  const pcm = new Int16Array(n);
-  let o = 0;
-  for (const f of vad.out) {
-    for (let i = 0; i < f.length; i++) pcm[o++] = Math.max(-32768, Math.min(32767, Math.round(f[i] * 32767)));
-  }
+  send(encodeFrames(vad.out));
   vad.out = [];
-  send(pcm.buffer);
 }
 
 function beginSpeech() {
@@ -368,13 +436,12 @@ function endSpeech() {
     return;
   }
   send({ type: "speech_end" });
-  awaitingReply = true;
   setOrb("thinking", "Thinking…");
 }
 
-function onFrame(frame) {
+function onFrame(frame: Float32Array) {
   let sum = 0;
-  for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+  for (const sample of frame) sum += sample * sample;
   const rms = Math.sqrt(sum / frame.length);
   $("micLevel").style.width = `${Math.min(100, rms * 600)}%`;
 
@@ -393,7 +460,10 @@ function onFrame(frame) {
   if (!vad.speaking) {
     vad.preroll.push(frame);
     if (vad.preroll.length > 15) vad.preroll.shift(); // 300 ms of pre-roll
-    if (playing && !$("bargeIn").checked) { vad.hot = 0; return; }
+    if (playing && !input("bargeIn").checked) {
+      vad.hot = 0;
+      return;
+    }
     const startThr = Math.max(0.012, vad.noise * 3) * (playing ? 2.5 : 1);
     if (rms > startThr) vad.hot++;
     else {
@@ -408,8 +478,11 @@ function onFrame(frame) {
   if (vad.out.length >= 5) flushOut(); // 100 ms packets
   const endThr = Math.max(0.008, vad.noise * 2);
   if (rms < endThr) vad.quiet += 20;
-  else { vad.quiet = 0; vad.voicedMs += 20; }
-  const silenceMs = Number($("silence").value);
+  else {
+    vad.quiet = 0;
+    vad.voicedMs += 20;
+  }
+  const silenceMs = Number(input("silence").value);
   if (vad.quiet >= silenceMs || performance.now() - vad.startedAt > 30000) endSpeech();
 }
 
@@ -425,7 +498,10 @@ function animate() {
     level = Math.min(1, Math.sqrt(s / data.length) * 5);
     if (orb.dataset.state !== "speaking") setOrb("speaking", "Speaking…");
   } else if (orb.dataset.state === "speaking") {
-    setOrb(mic.on ? "listening" : "idle", mic.on ? (mode() === "vad" ? "Listening…" : "Hold Space to talk") : "Mic off");
+    setOrb(
+      mic ? "listening" : "idle",
+      mic ? (mode() === "vad" ? "Listening…" : "Hold Space to talk") : "Mic off",
+    );
   }
   orb.style.setProperty("--level", level.toFixed(3));
   requestAnimationFrame(animate);
@@ -433,7 +509,19 @@ function animate() {
 requestAnimationFrame(animate);
 
 // ------------------------------------------------------------------ controls
-$("micBtn").addEventListener("click", () => (mic.on ? stopMic() : startMic().catch((e) => alertBox(`Mic error: ${e.message}`))));
+$("micBtn").addEventListener("click", () => {
+  if (mic) {
+    stopMic();
+    return;
+  }
+  const button = $("micBtn");
+  button.setAttribute("disabled", "");
+  startMic()
+    .finally(() => {
+      button.removeAttribute("disabled");
+    })
+    .catch(reportError);
+});
 $("stopBtn").addEventListener("click", interrupt);
 function interrupt() {
   player.stop(currentTurn);
@@ -441,37 +529,51 @@ function interrupt() {
 }
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
-  const text = $("textIn").value.trim();
+  const text = input("textIn").value.trim();
   if (!text) return;
-  player.ensure();
-  player.ctx.resume();
+  player.ensure().ctx.resume().catch(reportError);
   player.stop(currentTurn);
   addMsg("user", text, "⌨ typed");
   send({ type: "text", text });
-  $("textIn").value = "";
-  awaitingReply = true;
+  input("textIn").value = "";
 });
-$("volume").addEventListener("input", (e) => ui.setVolume(Number(e.target.value)));
-$("silence").addEventListener("input", (e) => { $("silLabel").textContent = `${e.target.value}ms`; });
+input("volume").addEventListener("input", () => {
+  ui.setVolume(input("volume").valueAsNumber);
+});
+input("silence").addEventListener("input", () => {
+  $("silLabel").textContent = `${input("silence").value}ms`;
+});
 $("resetBtn").addEventListener("click", () => {
   player.stop(currentTurn);
   log.replaceChildren();
+  liveUser = null;
   msgs.clear();
-  send({ type: "reset", voice: $("voiceOut").checked });
+  send({ type: "reset", voice: input("voiceOut").checked });
 });
-$("voiceOut").addEventListener("change", () => $("resetBtn").click());
-document.querySelectorAll('input[name="mode"]').forEach((r) =>
-  r.addEventListener("change", () => mic.on && setOrb("listening", mode() === "vad" ? "Listening…" : "Hold Space to talk")),
-);
+input("voiceOut").addEventListener("change", () => {
+  $("resetBtn").click();
+});
+for (const radio of document.querySelectorAll('input[name="mode"]')) {
+  radio.addEventListener("change", () => {
+    if (mic) setOrb("listening", mode() === "vad" ? "Listening…" : "Hold Space to talk");
+  });
+}
 window.addEventListener("keydown", (e) => {
   if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
-  if (e.code === "Space" && mode() === "ptt" && mic.on) { e.preventDefault(); pttDown = true; }
+  if (e.code === "Space" && mode() === "ptt" && mic) {
+    e.preventDefault();
+    pttDown = true;
+  }
   if (e.code === "Escape") interrupt();
 });
 window.addEventListener("keyup", (e) => {
   if (e.code === "Space") pttDown = false;
 });
-orb.addEventListener("pointerdown", () => { if (mode() === "ptt" && mic.on) pttDown = true; });
-window.addEventListener("pointerup", () => { pttDown = false; });
+orb.addEventListener("pointerdown", () => {
+  if (mode() === "ptt" && mic) pttDown = true;
+});
+window.addEventListener("pointerup", () => {
+  pttDown = false;
+});
 
 connect();

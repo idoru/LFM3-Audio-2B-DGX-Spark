@@ -1,0 +1,34 @@
+name: TypeScript
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: TypeScript quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Typecheck, lint, check formatting, build and test
+        run: npm run check
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.13"
+          python-version: "3.13"
+      - name: Install headless Chromium
+        run: uv run --locked --only-group dev playwright install --with-deps --only-shell chromium
+      - name: Verify the compiled client and microphone worklet
+        run: uv run --locked --only-group dev python -m unittest discover -s tests -p browser_smoke.py -v

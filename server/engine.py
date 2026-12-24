@@ -19,20 +19,25 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
+from importlib import import_module
 
 import numpy as np
 import torch
-from transformers import AutoModelForMultimodalLM, AutoProcessor
+from transformers import AutoModelForMultimodalLM, AutoProcessor, DynamicCache
+from transformers.cache_utils import CacheLayerMixin, LinearAttentionCacheLayerMixin
 from transformers.generation.streamers import BaseStreamer
 
 log = logging.getLogger("lfm3.engine")
 
-SPEECH_SAMPLING = dict(
-    audio_temperature=1.0, audio_top_k=128, audio_repetition_penalty=1.1, audio_repetition_window=4096
-)
+SPEECH_SAMPLING = {
+    "audio_temperature": 1.0,
+    "audio_top_k": 128,
+    "audio_repetition_penalty": 1.1,
+    "audio_repetition_window": 4096,
+}
 VOICE_SYSTEM = "Respond with function calls, and interleaved text and audio.\n\nList of tools:"
 TEXT_SYSTEM = "List of tools:"
 CALL_RE = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.DOTALL)
@@ -53,14 +58,27 @@ def parse_tool_calls(text: str) -> list[dict]:
     return calls
 
 
-class Cancelled(Exception):
+def visible_text(text: str) -> str:
+    # hide tool-call markup from the chat transcript; it is surfaced as structured tool events instead
+    text = CALL_RE.sub("", text)
+    cut = text.find("<tool_call>")
+    if cut >= 0:
+        text = text[:cut]
+    # hold back a possible partial "<tool_call>" prefix at the very end
+    for k in range(min(len(text), 10), 0, -1):
+        if "<tool_call>".startswith(text[-k:]):
+            return text[:-k]
+    return text
+
+
+class GenerationCancelledError(Exception):
     pass
 
 
 @dataclass
 class Session:
+    cache: DynamicCache
     voice: bool = True
-    cache: object = None
     length: int = 0
     pending: str = ""  # text to feed before the next segment (closes the previous turn)
     # streaming user audio
@@ -77,23 +95,25 @@ class Session:
 
 
 class _Streamer(BaseStreamer):
-    def __init__(self, fn, cancel: threading.Event, skip_first: bool):
+    def __init__(
+        self, fn: Callable[[torch.Tensor], None], cancel: threading.Event, *, skip_first: bool
+    ) -> None:
         self.fn, self.cancel, self.skip = fn, cancel, skip_first
 
-    def put(self, value):
+    def put(self, value: torch.Tensor) -> None:
         if self.cancel.is_set():
-            raise Cancelled()
+            raise GenerationCancelledError
         if self.skip:
             self.skip = False
             return
         self.fn(value)
 
-    def end(self):
+    def end(self) -> None:
         pass
 
 
 class Engine:
-    def __init__(self, model_id: str = "LiquidAI/LFM3-Audio-2B", device: str = "cuda"):
+    def __init__(self, model_id: str = "LiquidAI/LFM3-Audio-2B", device: str = "cuda") -> None:
         self.device = device
         t = time.time()
         self.model = AutoModelForMultimodalLM.from_pretrained(
@@ -117,13 +137,12 @@ class Engine:
         log.info("model loaded in %.1fs (dtype=%s)", time.time() - t, next(self.model.parameters()).dtype)
 
     # ---------------------------------------------------------------- plumbing
-    def submit(self, fn: Callable, *args, **kwargs) -> Future:
-        return self.executor.submit(self._guarded, fn, *args, **kwargs)
+    def submit[R, **P](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
+        def guarded() -> R:
+            with torch.inference_mode():
+                return fn(*args, **kwargs)
 
-    @staticmethod
-    def _guarded(fn, *args, **kwargs):
-        with torch.inference_mode():
-            return fn(*args, **kwargs)
+        return self.executor.submit(guarded)
 
     def _ids(self, text: str) -> torch.Tensor:
         return self.tok(text, add_special_tokens=False, return_tensors="pt").input_ids.to(self.device)
@@ -148,28 +167,22 @@ class Engine:
         self._sync_length(s)
 
     def _sync_length(self, s: Session) -> None:
-        # Workaround: the LFM3 conv layers' single-token decode path updates conv_state in place without advancing
+        # The LFM3 conv layers' single-token decode path updates conv_state in place without advancing
         # `cumulative_length_linear`, so after generate() the conv layers under-report the cache length (and
         # `get_seq_length()` reads layer 0, a conv layer). Take the true length from the attention layers.
         layers = s.cache.layers
-        true_len = max(int(l.get_seq_length()) for l in layers if not hasattr(l, "cumulative_length_linear"))
-        for l in layers:
-            if hasattr(l, "cumulative_length_linear") and l.cumulative_length_linear is not None:
-                if torch.is_tensor(l.cumulative_length_linear):
-                    l.cumulative_length_linear.fill_(true_len)
-                else:
-                    l.cumulative_length_linear = true_len
+        true_len = max(int(layer.get_seq_length()) for layer in layers if isinstance(layer, CacheLayerMixin))
+        for layer in layers:
+            if isinstance(layer, LinearAttentionCacheLayerMixin):
+                layer.cumulative_length_linear.fill_(true_len)
         s.length = true_len
 
     # ---------------------------------------------------------------- session lifecycle (GPU thread)
     def tool_schemas(self, tools: list[dict]) -> list[dict]:
         return [{"type": "function", "function": t} for t in tools]
 
-    def new_session(self, tools: list[dict], voice: bool = True) -> Session:
-        from transformers import DynamicCache
-
-        s = Session(voice=voice)
-        s.cache = DynamicCache(config=self.cfg.text_config)
+    def new_session(self, tools: list[dict], *, voice: bool = True) -> Session:
+        s = Session(cache=DynamicCache(config=self.cfg.text_config), voice=voice)
         system = self.processor.apply_chat_template(
             [{"role": "system", "content": VOICE_SYSTEM if voice else TEXT_SYSTEM}],
             tools=self.tool_schemas(tools) or None,
@@ -186,8 +199,10 @@ class Engine:
         s.asr_mel = torch.empty((1, self.fe.feature_size, 0), device=self.device)
         s.asr_chunks, s.asr_text, s.audio_seconds, s.in_audio = 0, "", 0.0, True
 
-    def _asr_step(self, s: Session, mel: torch.Tensor, is_final: bool) -> str:
-        restart = s.asr_state is None or s.asr_chunks >= 25  # new text context every ~24 s, per the model card
+    def _asr_step(self, s: Session, mel: torch.Tensor, *, is_final: bool) -> str:
+        restart = (
+            s.asr_state is None or s.asr_chunks >= 25
+        )  # new text context every ~24 s, per the model card
         out = self.model.transcribe_live(
             mel,
             s.asr_state,
@@ -203,11 +218,11 @@ class Engine:
         s.asr_text += piece
         return piece
 
-    def push_audio(self, s: Session, pcm16k: np.ndarray, is_final: bool = False) -> str:
+    def push_audio(self, s: Session, pcm16k: np.ndarray, *, is_final: bool = False) -> str:
         """Prefill a chunk of 16 kHz mono float32 audio into the LM cache and advance live ASR.
 
         Returns newly transcribed text (may be empty)."""
-        if not s.in_audio:
+        if not s.in_audio or s.asr_mel is None:
             return ""
         s.audio_seconds += len(pcm16k) / 16000
         feats, s.feat_cache = self.fe.stream(pcm16k, s.feat_cache, is_final=is_final)
@@ -223,10 +238,10 @@ class Engine:
         while s.asr_mel.shape[-1] > self.asr_chunk_frames or (
             not is_final and s.asr_mel.shape[-1] == self.asr_chunk_frames
         ):
-            new_text += self._asr_step(s, s.asr_mel[..., : self.asr_chunk_frames], False)
+            new_text += self._asr_step(s, s.asr_mel[..., : self.asr_chunk_frames], is_final=False)
             s.asr_mel = s.asr_mel[..., self.asr_chunk_frames :]
         if is_final:
-            new_text += self._asr_step(s, s.asr_mel, True)
+            new_text += self._asr_step(s, s.asr_mel, is_final=True)
             s.in_audio = False
         return new_text
 
@@ -243,7 +258,7 @@ class Engine:
         self._feed_text(s, f"<|im_start|>tool\n<tool_response>\n{body}\n</tool_response><|im_end|>\n")
 
     def cancel_audio(self, s: Session) -> None:
-        """Abandon an in-progress user utterance (e.g. it was too short): close the turn so the cache stays valid."""
+        """Close an abandoned utterance so that the cache stays valid."""
         if s.in_audio:
             self.push_audio(s, np.zeros(0, dtype=np.float32), is_final=True)
             self._feed_text(s, "<|im_end|>\n")
@@ -264,66 +279,23 @@ class Engine:
         s.pending = ""
         ids = self._ids(prompt)
         t0 = time.perf_counter()
-        timing = {"first_text": None, "first_audio": None}
+        first_text: float | None = None
         token_ids: list[int] = []
-        emitted = [""]  # visible text already sent
-        frames: list[torch.Tensor] = []
-        codec_cache = [None]
-        sent_audio = [0]
-        audio_samples = [0]
+        emitted = ""  # visible text already sent
+        audio = _AudioStream(self, on_audio, t0)
 
-        def visible(text: str) -> str:
-            # hide tool-call markup from the chat transcript; it is surfaced as structured tool events instead
-            text = CALL_RE.sub("", text)
-            cut = text.find("<tool_call>")
-            if cut >= 0:
-                text = text[:cut]
-            # hold back a possible partial "<tool_call>" prefix at the very end
-            for k in range(min(len(text), 10), 0, -1):
-                if "<tool_call>".startswith(text[-k:]):
-                    return text[:-k]
-            return text
-
-        def put_text(value: torch.Tensor):
+        def put_text(value: torch.Tensor) -> None:
+            nonlocal emitted, first_text
             tid = int(value.reshape(-1)[0])
             token_ids.append(tid)
-            if timing["first_text"] is None:
-                timing["first_text"] = time.perf_counter() - t0
-            text = visible(self.tok.decode(token_ids, skip_special_tokens=True))
-            if len(text) > len(emitted[0]) and text.startswith(emitted[0]):
-                on_text(text[len(emitted[0]) :])
-                emitted[0] = text
+            if first_text is None:
+                first_text = time.perf_counter() - t0
+            text = visible_text(self.tok.decode(token_ids, skip_special_tokens=True))
+            if len(text) > len(emitted) and text.startswith(emitted):
+                on_text(text[len(emitted) :])
+                emitted = text
 
-        def decode_frames(final: bool):
-            from importlib import import_module
-
-            if codec_cache[0] is None:
-                mod = import_module(type(self.codec).__module__)
-                codec_cache[0] = mod.LiquidCodecStreamingCache(self.codec.config)
-            if codec_cache[0].finished:
-                return
-            codes = (
-                torch.stack(frames, dim=-1)[None]
-                if frames
-                else torch.zeros((1, self.cfg.num_codebooks, 0), dtype=torch.long, device=self.device)
-            )
-            frames.clear()
-            wav = self.codec.decode(codes, streaming_cache=codec_cache[0], finalize=final).audio_values[0]
-            if wav.numel():
-                pcm = wav.float().clamp(-1, 1).cpu().numpy()
-                audio_samples[0] += len(pcm)
-                if timing["first_audio"] is None:
-                    timing["first_audio"] = time.perf_counter() - t0
-                on_audio(pcm)
-
-        def put_audio(codes: torch.Tensor):
-            frames.append(codes.to(self.device))
-            sent_audio[0] += 1
-            # small first chunk for low latency, then larger chunks for efficiency
-            if len(frames) >= (2 if sent_audio[0] <= 2 else 4):
-                decode_frames(final=False)
-
-        kwargs = dict(SPEECH_SAMPLING) if s.voice else dict(suppress_mixed=True, suppress_audio_out=True)
+        kwargs = dict(SPEECH_SAMPLING) if s.voice else {"suppress_mixed": True, "suppress_audio_out": True}
         reason = "stop"
         try:
             self.model.generate(
@@ -332,35 +304,35 @@ class Engine:
                 past_key_values=s.cache,
                 max_new_tokens=max_new_tokens,
                 streamer=_Streamer(put_text, cancel, skip_first=True),
-                audio_streamer=_Streamer(put_audio, cancel, skip_first=False),
+                audio_streamer=_Streamer(audio.put, cancel, skip_first=False),
                 return_dict_in_generate=True,
                 **kwargs,
             )
-        except Cancelled:
+        except GenerationCancelledError:
             reason = "interrupted"
         finally:
-            if codec_cache[0] is not None and reason != "interrupted":
-                decode_frames(final=True)
+            if audio.started and reason != "interrupted":
+                audio.decode(final=True)
         self._sync_length(s)
         last = token_ids[-1] if token_ids else None
         if last == self.im_end:
             s.pending = "\n"
         else:
             if reason == "stop":
-                reason = "length" if len(token_ids) + sent_audio[0] >= max_new_tokens else "stop"
+                reason = "length" if len(token_ids) + audio.frame_count >= max_new_tokens else "stop"
             s.pending = "<|im_end|>\n"
         full = self.tok.decode(token_ids, skip_special_tokens=True)
         s.turns += 1
         elapsed = time.perf_counter() - t0
         return {
-            "text": visible(full) if reason == "interrupted" else CALL_RE.sub("", full).strip(),
+            "text": visible_text(full) if reason == "interrupted" else CALL_RE.sub("", full).strip(),
             "tool_calls": parse_tool_calls(full) if reason != "interrupted" else [],
             "reason": reason,
-            "ttft_ms": None if timing["first_text"] is None else round(timing["first_text"] * 1000),
-            "ttfa_ms": None if timing["first_audio"] is None else round(timing["first_audio"] * 1000),
+            "ttft_ms": None if first_text is None else round(first_text * 1000),
+            "ttfa_ms": None if audio.first_audio is None else round(audio.first_audio * 1000),
             "gen_s": round(elapsed, 3),
-            "audio_s": round(audio_samples[0] / 24000, 3),
-            "rtf": round(elapsed / (audio_samples[0] / 24000), 3) if audio_samples[0] else None,
+            "audio_s": round(audio.sample_count / 24000, 3),
+            "rtf": round(elapsed / (audio.sample_count / 24000), 3) if audio.sample_count else None,
             "context_tokens": s.length,
         }
 
@@ -377,3 +349,51 @@ class Engine:
             self.push_audio(s, (rng.standard_normal(1600) * 0.01).astype(np.float32))
         self.end_audio(s)
         torch.cuda.synchronize()
+
+
+class _AudioStream:
+    """Buffer codec frames and track output timing for one generation."""
+
+    def __init__(self, engine: Engine, on_audio: Callable[[np.ndarray], None], start: float) -> None:
+        self.engine = engine
+        self.on_audio = on_audio
+        self.start = start
+        self.frames: list[torch.Tensor] = []
+        self.frame_count = 0
+        self.sample_count = 0
+        self.first_audio: float | None = None
+        self.cache = None
+
+    @property
+    def started(self) -> bool:
+        return self.cache is not None
+
+    def put(self, codes: torch.Tensor) -> None:
+        self.frames.append(codes.to(self.engine.device))
+        self.frame_count += 1
+        # Decode the first two frames early, then use larger batches for throughput.
+        if len(self.frames) >= (2 if self.frame_count <= 2 else 4):
+            self.decode(final=False)
+
+    def decode(self, *, final: bool) -> None:
+        codec = self.engine.codec
+        if self.cache is None:
+            module = import_module(type(codec).__module__)
+            self.cache = module.LiquidCodecStreamingCache(codec.config)
+        if self.cache.finished:
+            return
+        codes = (
+            torch.stack(self.frames, dim=-1)[None]
+            if self.frames
+            else torch.zeros(
+                (1, self.engine.cfg.num_codebooks, 0), dtype=torch.long, device=self.engine.device
+            )
+        )
+        self.frames.clear()
+        wav = codec.decode(codes, streaming_cache=self.cache, finalize=final).audio_values[0]
+        if wav.numel():
+            pcm = wav.float().clamp(-1, 1).cpu().numpy()
+            self.sample_count += len(pcm)
+            if self.first_audio is None:
+                self.first_audio = time.perf_counter() - self.start
+            self.on_audio(pcm)

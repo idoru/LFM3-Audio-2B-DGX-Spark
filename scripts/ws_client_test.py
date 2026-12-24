@@ -1,7 +1,7 @@
 """End-to-end test of the running demo server, acting exactly like the browser does.
 
 Streams a WAV file over the WebSocket in real time (20 ms frames, 100 ms packets, as the mic would),
-mocks tool results, saves the streamed 24 kHz audio, and reports latencies.
+observes Pi tool calls, saves the streamed 24 kHz audio, and reports latencies.
 
     uv run --locked python scripts/ws_client_test.py --url wss://localhost:8766/ws out/tts_question.wav
 """
@@ -16,16 +16,6 @@ import librosa
 import numpy as np
 import soundfile as sf
 from websockets.asyncio.client import ClientConnection, connect
-
-FAKE_TOOLS = {
-    "get_weather": lambda a: {"city": a.get("city"), "condition": "light rain", "temperature_c": 14},
-    "get_current_time": lambda _: {"local_time": "Friday, December 11, 2026 at 3:45 PM", "time_zone": "UTC"},
-    "set_timer": lambda a: {"ok": True, "timer_id": 1, "seconds": a.get("seconds")},
-    "add_todo": lambda _: {"ok": True, "count": 1},
-    "list_todos": lambda _: {"items": []},
-    "set_volume": lambda a: {"ok": True, "volume": a.get("volume")},
-    "set_theme": lambda a: {"ok": True, **a},
-}
 
 
 async def turn(ws: ClientConnection, out_wav: str) -> tuple[str, dict, np.ndarray]:
@@ -45,16 +35,13 @@ async def turn(ws: ClientConnection, out_wav: str) -> tuple[str, dict, np.ndarra
             print(f"   asr{' FINAL' if m['final'] else ''}: {m.get('full', m['text'])!r}")
         elif m["type"] == "text":
             text += m["delta"]
-        elif m["type"] == "tool_call" and m.get("server"):
-            print(f"   server tool {m['name']}({m['arguments']})")
         elif m["type"] == "tool_call":
-            result = FAKE_TOOLS[m["name"]](m["arguments"])
-            print(f"   tool_call {m['name']}({m['arguments']}) -> {result}")
-            await ws.send(json.dumps({"type": "tool_result", "id": m["id"], "result": result}))
+            print(f"   agent tool {m['name']}({m['arguments']})")
         elif m["type"] == "turn_end":
             pcm = np.concatenate(audio) if audio else np.zeros(0, dtype=np.int16)
-            if len(pcm):
-                sf.write(out_wav, pcm, 24000)
+            if not len(pcm):
+                raise RuntimeError(f"Expected streamed speech, got {m}")
+            sf.write(out_wav, pcm, 24000)
             print(f"   reply: {text!r}")
             print(
                 f"   stats: {m['stats']}  | client-side first audio byte after speech_end: "

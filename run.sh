@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Launch the LFM3-Audio-2B live demo (HTTPS so browsers allow the microphone off-localhost).
+# Run the public Pi gateway and a private, local-only GPU worker.
 set -euo pipefail
 cd "$(dirname "$0")"
-# Compile the browser modules with the locked local compiler.
 if [[ ! -x node_modules/.bin/tsc || package-lock.json -nt node_modules/.package-lock.json ]]; then
   npm ci --include=dev --ignore-scripts
 fi
@@ -14,4 +13,25 @@ if [[ ! -f certs/cert.pem ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout certs/key.pem -out certs/cert.pem \
     -subj "/CN=$(hostname)" -addext "subjectAltName=DNS:$(hostname),DNS:localhost,IP:127.0.0.1,${ips}"
 fi
-exec uv run --locked --no-dev python -m server.app --port "${PORT:-8766}" --ssl-cert certs/cert.pem --ssl-key certs/key.pem "$@"
+runtime=$(mktemp -d)
+worker=
+gateway=
+cleanup() {
+  if [[ -n $gateway ]]; then kill "$gateway" 2>/dev/null || true; fi
+  if [[ -n $worker ]]; then kill "$worker" 2>/dev/null || true; fi
+  wait || true
+  rm -f "$runtime/model.sock"
+  rmdir "$runtime"
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+uv run --locked --no-dev python -m server.app --socket "$runtime/model.sock" &
+worker=$!
+until [[ -S $runtime/model.sock ]]; do
+  kill -0 "$worker"
+  sleep .2
+done
+node agent/server.ts --socket "$runtime/model.sock" --port "${PORT:-8766}" --host "${HOST:-0.0.0.0}" \
+  --cert certs/cert.pem --key certs/key.pem "$@" &
+gateway=$!
+wait -n "$worker" "$gateway"

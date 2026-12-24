@@ -1,0 +1,108 @@
+[
+  {
+    "name": "answer_from_knowledge",
+    "description": "Use for general questions, chit-chat, facts, advice or anything no other tool handles. Returns guidance; then answer the user yourself.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  {
+    "name": "get_current_time",
+    "description": "Get the user's current local date, time and time zone.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  {
+    "name": "get_weather",
+    "description": "Get the current weather for a city.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "city": {
+          "type": "string",
+          "description": "City name, e.g. Paris"
+        }
+      },
+      "required": ["city"]
+    }
+  },
+  {
+    "name": "set_timer",
+    "description": "Start a countdown timer on the user's screen.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "seconds": {
+          "type": "integer",
+          "description": "Duration in seconds."
+        },
+        "label": {
+          "type": "string",
+          "description": "Short label for the timer."
+        }
+      },
+      "required": ["seconds"]
+    }
+  },
+  {
+    "name": "add_todo",
+    "description": "Add an item to the user's to-do list.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "description": "The to-do item."
+        }
+      },
+      "required": ["item"]
+    }
+  },
+  {
+    "name": "list_todos",
+    "description": "Read the user's current to-do list.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  {
+    "name": "set_volume",
+    "description": "Set the speaker volume of the assistant's voice.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "volume": {
+          "type": "integer",
+          "description": "Volume from 0 to 100."
+        }
+      },
+      "required": ["volume"]
+    }
+  },
+  {
+    "name": "set_theme",
+    "description": "Change the app's color theme.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "Light or dark mode."
+        },
+        "accent": {
+          "type": "string",
+          "description": "Accent color name or hex, e.g. teal or #ff6600."
+        }
+      },
+      "required": []
+    }
+  }
+]

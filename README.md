@@ -1,8 +1,9 @@
-# LFM3-Audio-2B on DGX Spark: live voice chat + browser tools
+# LFM3-Audio-2B on DGX Spark: live voice chat with Pi Durable
 
 [LiquidAI/LFM3-Audio-2B](https://huggingface.co/LiquidAI/LFM3-Audio-2B) running locally in **BF16** on an
 NVIDIA GB10 (DGX Spark, aarch64, CUDA 13). It covers text, ASR, TTS, interleaved text and speech, tool calling,
-and live streaming audio. A web demo does hands-free voice chat and runs tool calls in the browser.
+and live streaming audio. The [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
+agent runs locally on the Spark. The browser captures and plays audio, displays transcripts and renders tool state.
 
 ![demo](docs/demo.png)
 
@@ -15,7 +16,7 @@ plus Node.js 24 or newer with npm. Make sure OpenSSL is available. From the repo
 ./run.sh
 ```
 
-The launcher installs the locked npm tools when needed and compiles the browser modules to `web/dist/`.
+The launcher installs the locked npm dependencies when needed and compiles the browser modules to `web/dist/`.
 It uses `uv run --locked --no-dev` to create a Python 3.13 environment in `.venv/` and install
 the runtime dependencies from `uv.lock`. The Linux ARM64 PyTorch wheel on PyPI includes CUDA 13 support.
 To install dependencies ahead of time, run `uv sync --locked --no-dev`. The first launch generates a
@@ -33,13 +34,45 @@ over HTTPS or `localhost`. Click **Start mic** and talk. You can also type.
 - **Barge-in:** off by default, because speaker echo would interrupt the assistant. Turn it on with headphones. **Stop**/<kbd>Esc</kbd> always works.
 - **Spoken replies** toggle: off switches to a text-only session that still has tools.
 
-### Example tools (executed in the browser, `frontend/tools.ts`)
+### Sessions and recovery
+
+The Node gateway serves the UI and WebSocket endpoint. It uses Pi Durable 1.11.0, a local Pi AI
+provider and one SQLite database per session. The Python worker loads the model once and serves
+inference over a Unix socket inside a private temporary directory. Use `HOST` and `PORT` to change
+the listener, `MODEL_ID` for another compatible model and `./run.sh --data /path/to/state` to choose
+the database directory. Use one gateway per data directory.
+
+- A tab keeps a random session key in `sessionStorage` and sends it as a WebSocket subprotocol.
+  Reloading that tab or reconnecting restores the conversation. A fresh independent tab starts a new one.
+  Protect the key like a password. A second connection with the same key takes over the session.
+- The agent keeps the live GPU cache for 60 seconds after disconnect. A reload during generation
+  waits for the submitted turn to finish. A recording that never reached end of speech is discarded.
+- After eviction or a restart, the worker prefills the active transcript, tool calls and results in order.
+  Recovery preserves conversational context using ASR text. Acoustic details and the exact GPU cache are
+  lost. In-flight work is stopped on cold open, so an interrupted reply may be incomplete. Completed
+  actions are never executed by history replay. A crash between an effect and its result can leave the
+  effect visible in the panel without a corresponding confirmation.
+- Reset and changing spoken replies start a new model context. Timers, to-dos and display preferences
+  stay with the session. Timer deadlines are absolute. The browser chimes while open and shows elapsed
+  timers as done on reload. Old browser-local to-dos are not uploaded.
+- The default `.sessions/` directory stores transcripts, tools and panel state on disk, without raw PCM.
+  Reset keeps older records. Closing a tab loses its key but leaves the database on disk. To erase all
+  saved history, stop the gateway and remove its session directory. There is no account login or automatic
+  expiry. Bind the demo to a trusted network.
+
+### Agent tools
+
+`agent/catalog.json` defines the schemas for Pi validation and the LFM prompt. `agent/tools.ts`
+registers the tools and stores panel state in a Pi session document. The browser sends manual control
+edits and its time zone. Tool results come from the agent.
+
+
 | tool | what it does |
 |---|---|
-| `get_weather(city)` | live weather via Open-Meteo, fetched by the browser |
+| `get_weather(city)` | live weather via Open-Meteo, fetched by the agent |
 | `get_current_time()` | browser local time and time zone |
 | `set_timer(seconds, label)` | countdown in the side panel, with a chime when it finishes |
-| `add_todo(item)` / `list_todos()` | to-do list kept in localStorage |
+| `add_todo(item)` / `list_todos()` | session to-do list in SQLite |
 | `set_volume(volume)` | assistant voice volume |
 | `set_theme(mode, accent)` | light/dark mode and accent color |
 | `answer_from_knowledge()` | server-side routing tool, see the notes below |
@@ -49,19 +82,25 @@ over HTTPS or `localhost`. Click **Start mic** and talk. You can also type.
 ```
 mic ─AudioWorklet (resample → 16 kHz)─▶ VAD ─100 ms Int16 packets─▶ WebSocket
                                                                       │
-   GPU worker thread (single, FIFO)  ◀────────────────────────────────┘
+   GPU worker thread (single, FIFO)  ◀── Unix socket ◀── Pi gateway ◀──┘
    ├─ prefill_audio(): causal encoder → LM KV cache, *while the user is still talking*
    ├─ transcribe_live(): live captions from the same audio (0.96 s chunks)
    └─ on speech_end: generate() with the cache, starting from "<|im_end|>\n<|im_start|>assistant\n"
         ├─ text streamer  ──▶ text deltas
         ├─ audio streamer ──▶ LiquidCodec streaming decode (2 frames first, then 4) ──▶ 24 kHz PCM
-        └─ <tool_call> parsed ─▶ browser runs the tool ─▶ <tool_response> appended ─▶ generate again
+        └─ <tool_call> parsed ─▶ Pi runs the tool ─▶ <tool_response> appended ─▶ generate again
 ```
 
-Each conversation keeps **one persistent KV cache**, so each turn is appended rather than re-encoding the history.
-Tool results, barge-in and multi-turn memory all work on that cache.
+The agent submits the final caption for durable history while the live model uses the already-prefilled
+audio. The provider sends only new typed input or ordered tool results to that cache. Text and PCM stream
+immediately. Stop and barge-in abort the Pi run, cancel the GPU streamer and rebuild the cache from committed
+context. If text-only replay biases a voice turn toward a silent answer, the worker replaces the first plain
+text sample with LFM's mixed-mode prefix before decoding it. Tool calls keep their native format.
 
 ## Measured on GB10 (BF16, eager PyTorch, no CUDA graphs)
+
+The table gives the original engine baseline. A spoken timer request through Pi on the Spark took
+866 ms from speech end to first audio in a local WebSocket run, including the tool round.
 
 | metric | value |
 |---|---|
@@ -94,9 +133,9 @@ submitting a pull request. Keep `pyproject.toml` and `uv.lock` in sync when chan
 
 ## TypeScript quality checks
 
-Edit the TypeScript sources in `frontend/`. The app uses DOM APIs and an AudioWorklet, with no browser
-framework. The compiler writes native ES modules to `web/dist/`, which FastAPI serves under
-`/static/dist/`. Run `npm run build` after edits or before starting `server.app` directly.
+Node runs the TypeScript agent in `agent/` directly. Edit browser modules in `frontend/` and run
+`npm run build` to update `web/dist/`. The gateway serves these ES modules under `/static/dist/`.
+The browser uses DOM APIs and an AudioWorklet.
 
 ```bash
 npm ci --ignore-scripts
@@ -105,7 +144,10 @@ npm run check
 
 The `TypeScript quality` job checks strict types, runs type-aware ESLint with zero warnings allowed,
 checks formatting, builds the browser modules, and runs the Node tests. Both languages check the same
-messages and PCM bytes in `tests/protocol.json`.
+messages and PCM bytes in `tests/protocol.json`. Recovery tests use real Pi SQLite storage, a scripted
+inference backend and subprocesses that exit at two different tool commit boundaries. Application
+types are strict. The agent skips dependency declaration checking because Chord declarations currently
+conflict with `exactOptionalPropertyTypes`. The browser build checks declarations.
 
 To verify the compiled client in Chromium, run the following after building. The test uses a fake
 microphone and a simulated WebSocket peer, so it needs no model, GPU, or running demo.
@@ -116,6 +158,19 @@ uv run --locked --only-group dev python -m unittest discover -s tests -p browser
 ```
 
 ## Verification
+
+For a real browser recovery test, build the client and install Chromium as above. In a private directory
+start an inference worker, then run the second command from a separate terminal with the same socket path.
+
+```bash
+mkdir -p -m 700 out/recovery
+uv run --locked python -m server.app --socket "$PWD/out/recovery/model.sock"
+uv run --locked python scripts/recovery_test.py "$PWD/out/recovery/model.sock"
+```
+
+The test starts its own loopback gateway and temporary SQLite directory. It reloads Chromium twice,
+kills that gateway during a tool round, restarts it on the same port and verifies the remembered timer
+name, streamed audio, to-do state, reset, voice mode and isolation across tabs.
 
 Run the scripts from the repository root. The smoke test writes `out/tts_question.wav` for the engine
 and WebSocket tests. Use a writable cache for the model's Python modules.
@@ -143,7 +198,7 @@ uv run --locked python scripts/browser_test.py out/fake_mic.wav
 | `scripts/engine_test.py` | Streamed mic audio, tool rounds, and multi-turn memory ("What city did I ask about?" → Paris). |
 | `scripts/ws_client_test.py out/tts_question.wav` | Acts as the browser over the WebSocket in real time: spoken turn, typed turn and barge-in. |
 | `scripts/asr_check.py out/e2e_reply*.wav` | Transcribes the **streamed** reply audio back to the generated text, word for word. |
-| `scripts/browser_test.py out/fake_mic.wav` | Headless Chromium with a WAV as the microphone drives the real UI. Timer, theme, live Tokyo weather and a general question all happen in the page. |
+| `scripts/browser_test.py out/fake_mic.wav` | Headless Chromium with a WAV as the microphone drives the real UI. The browser shows agent tool updates and plays streamed speech. |
 
 ## Notes / gotchas found along the way
 

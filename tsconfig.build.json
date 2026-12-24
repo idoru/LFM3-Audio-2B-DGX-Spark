@@ -4,6 +4,7 @@
     "rootDir": "frontend",
     "outDir": "web/dist",
     "types": [],
+    "skipLibCheck": false,
     "noEmit": false
   },
   "include": ["frontend/**/*.ts"]

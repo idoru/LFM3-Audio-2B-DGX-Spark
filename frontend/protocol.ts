@@ -1,10 +1,25 @@
-// Browser counterpart to server/app.py. Only validated data leaves the wire boundary.
+// Browser counterpart to agent/server.ts. Only validated data leaves the wire boundary.
 export type Fields = Record<string, unknown>;
 export type ClientMessage =
   | { type: "speech_start" | "speech_end" | "speech_cancel" | "interrupt" }
   | { type: "text"; text: string }
   | { type: "reset"; voice: boolean }
-  | { type: "tool_result"; id: string; result: Fields };
+  | { type: "toggle"; index: number }
+  | { type: "clear" }
+  | { type: "volume"; value: number }
+  | { type: "zone"; zone: string };
+
+export interface Controls {
+  timers: { id: number; label: string; endsAt: number }[];
+  todos: { text: string; done: boolean }[];
+  mode: "dark" | "light";
+  volume: number;
+  accent: string;
+}
+export interface HistoryItem {
+  role: "user" | "assistant" | "tool";
+  text: string;
+}
 
 export interface Stats {
   finalize_ms?: number | null;
@@ -16,11 +31,14 @@ export interface Stats {
 }
 
 export type ServerMessage =
+  | { type: "controls"; state: Controls }
+  | { type: "history"; items: HistoryItem[] }
   | { type: "ready"; voice: boolean; context_tokens: number; max_context: number }
   | { type: "asr"; text: string; final: boolean; cancelled?: boolean; full?: string; audio_s?: number }
   | { type: "turn_start" | "tool_round"; turn: number }
   | { type: "text"; turn: number; delta: string }
   | { type: "tool_call"; turn: number; id: string; name: string; arguments: Fields; server?: boolean }
+  | { type: "tool_result"; id: string; text: string }
   | { type: "turn_end"; turn: number; reason: string; text: string; stats: Stats }
   | { type: "notice" | "error"; message: string };
 
@@ -41,6 +59,37 @@ function isMessage(m: unknown): m is ServerMessage {
   if (!isRecord(m)) return false;
   const turn = Number.isSafeInteger(m.turn);
   switch (m.type) {
+    case "history":
+      return (
+        Array.isArray(m.items) &&
+        m.items.every(
+          (item: unknown) =>
+            isRecord(item) &&
+            typeof item.text === "string" &&
+            (item.role === "user" || item.role === "assistant" || item.role === "tool"),
+        )
+      );
+    case "controls": {
+      const s = m.state;
+      return (
+        isRecord(s) &&
+        typeof s.accent === "string" &&
+        (s.mode === "light" || s.mode === "dark") &&
+        Number.isFinite(s.volume) &&
+        Array.isArray(s.todos) &&
+        s.todos.every(
+          (t: unknown) => isRecord(t) && typeof t.text === "string" && typeof t.done === "boolean",
+        ) &&
+        Array.isArray(s.timers) &&
+        s.timers.every(
+          (t: unknown) =>
+            isRecord(t) &&
+            Number.isSafeInteger(t.id) &&
+            Number.isFinite(t.endsAt) &&
+            typeof t.label === "string",
+        )
+      );
+    }
     case "ready":
       return (
         typeof m.voice === "boolean" &&
@@ -69,6 +118,8 @@ function isMessage(m: unknown): m is ServerMessage {
         isRecord(m.arguments) &&
         (m.server === undefined || typeof m.server === "boolean")
       );
+    case "tool_result":
+      return typeof m.id === "string" && typeof m.text === "string";
     case "turn_end":
       return turn && typeof m.reason === "string" && typeof m.text === "string" && validStats(m.stats);
     case "error":

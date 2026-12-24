@@ -2,7 +2,7 @@ name: TypeScript
 on:
   pull_request:
   push:
-    branches: [main]
+  workflow_dispatch:
   merge_group:
 
 permissions:
@@ -17,6 +17,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify launcher syntax and shell safety
+        run: |
+          bash -n run.sh
+          shellcheck run.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"

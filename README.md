@@ -113,9 +113,34 @@ The table gives the original engine baseline. A spoken timer request through Pi 
 | speech generation real-time factor | 0.42–0.45 (≈2.3× faster than playback) |
 | live ASR | 4.2 s of audio transcribed in 0.5 s |
 
+## GitHub Actions
+
+The Python and TypeScript quality jobs run on every push, pull request update and merge queue entry.
+Both workflows also support manual runs. The Ubuntu job checks the launcher with Bash and ShellCheck
+and runs the TypeScript and browser checks below. The macOS job runs Python checks and a CPU integration
+suite using Chromium, the compiled client, the Pi gateway, SQLite and the Python inference socket.
+A scripted engine supplies the model responses and silent PCM frames. The suite checks microphone
+input, tool execution, barge-in, repeated reloads and a crash during a tool round. It reads the timer
+name from the restored tool result.
+
+To reproduce the launcher and CPU integration checks locally, install Node.js 24+, uv and ShellCheck
+and run these commands from the repository root.
+
+```bash
+bash -n run.sh
+shellcheck run.sh
+npm ci --ignore-scripts
+npm run build
+uv run --locked playwright install --only-shell chromium
+uv run --locked python -m unittest discover -s tests -p integration.py -v
+```
+
+Real inference, ASR, speech quality, VAD with recorded speech and GPU timing still require the
+[hardware verification steps](#verification).
+
 ## Python quality checks
 
-Run the same checks as the `Python quality` job from the repository root. The first two Ruff commands
+Run the Python-only portion of the `Python quality` job from the repository root. The first two Ruff commands
 need only the lint tools. Type checks and tests use the locked project dependencies, including Playwright.
 The tests run on CPU without downloading the model.
 

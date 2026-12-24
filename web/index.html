@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LFM3 Live</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>LFM3 Live</h1>
+        <p class="sub">LiquidAI/LFM3-Audio-2B · BF16 · local GPU</p>
+      </div>
+    </div>
+    <div class="status">
+      <span id="conn" class="pill pill-off">connecting…</span>
+      <div class="ctx" title="Conversation context used">
+        <div class="ctx-bar"><span id="ctxFill"></span></div>
+        <span id="ctxLabel" class="mono">0 / 30k</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="chat" aria-label="Conversation">
+      <div id="log" class="log" aria-live="polite">
+        <div class="empty" id="empty">
+          <p class="empty-title">Press <strong>Start mic</strong> and just talk.</p>
+          <p>Speech is streamed into the model while you speak, and the reply comes back as live text + voice.
+            Try: <em>“What's the weather in Tokyo?”</em>, <em>“Set a two minute timer for tea”</em>,
+            <em>“Add buy oat milk to my to-do list”</em>, <em>“Switch to light mode with an orange accent”</em>.</p>
+        </div>
+      </div>
+      <form id="composer" class="composer" autocomplete="off">
+        <input id="textIn" type="text" placeholder="…or type a message" aria-label="Message" />
+        <button type="submit" class="btn">Send</button>
+      </form>
+    </section>
+
+    <aside class="side">
+      <div class="panel voice">
+        <div class="orb-wrap">
+          <div id="orb" class="orb" data-state="idle"><span></span></div>
+        </div>
+        <p id="voiceState" class="voice-state">Mic off</p>
+        <div class="row">
+          <button id="micBtn" class="btn btn-primary" type="button">Start mic</button>
+          <button id="stopBtn" class="btn" type="button" title="Stop the assistant (Esc)">Stop</button>
+        </div>
+        <div class="seg" role="radiogroup" aria-label="Mic mode">
+          <label><input type="radio" name="mode" value="vad" checked /> Hands-free</label>
+          <label><input type="radio" name="mode" value="ptt" /> Push-to-talk <kbd>Space</kbd></label>
+        </div>
+        <label class="check"><input id="bargeIn" type="checkbox" /> Allow barge-in (use headphones)</label>
+        <label class="slider">Volume <input id="volume" type="range" min="0" max="100" value="80" /><span id="volLabel" class="mono">80</span></label>
+        <label class="slider">End-of-speech <input id="silence" type="range" min="300" max="1500" step="50" value="700" /><span id="silLabel" class="mono">700ms</span></label>
+        <div class="meter" aria-hidden="true"><span id="micLevel"></span></div>
+      </div>
+
+      <div class="panel">
+        <h2>Timers</h2>
+        <ul id="timers" class="list"><li class="muted">No timers</li></ul>
+      </div>
+
+      <div class="panel">
+        <h2>To-do <button id="todoClear" class="link" type="button">clear done</button></h2>
+        <ul id="todos" class="list"></ul>
+      </div>
+
+      <div class="panel">
+        <h2>Session <button id="resetBtn" class="link" type="button">new conversation</button></h2>
+        <label class="check"><input id="voiceOut" type="checkbox" checked /> Spoken replies (off = text-only)</label>
+        <dl id="lastStats" class="stats mono"></dl>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

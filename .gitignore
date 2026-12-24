@@ -1,0 +1,7 @@
+.venv/
+.hf_modules/
+certs/
+out/
+__pycache__/
+*.log
+.pw-browsers/

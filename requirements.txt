@@ -1,0 +1,14 @@
+# Install with (aarch64 / CUDA 13, e.g. DGX Spark GB10):
+#   uv venv -p 3.12 .venv && uv pip install -p .venv --index-strategy unsafe-best-match \
+#     --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements.txt
+torch==2.15.0
+transformers==5.27.0
+accelerate==1.16.0
+librosa==1.0.1
+soundfile==0.14.0
+numpy==2.5.5
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
+# test tooling
+websockets==17.4
+playwright==1.66.0

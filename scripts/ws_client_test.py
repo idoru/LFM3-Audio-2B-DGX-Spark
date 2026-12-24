@@ -3,7 +3,7 @@
 Streams a WAV file over the WebSocket in real time (20 ms frames, 100 ms packets, as the mic would), executes the
 tool calls it receives with fake results, saves the assistant's streamed 24 kHz audio, and reports latencies.
 
-    python scripts/ws_client_test.py --url wss://localhost:8766/ws out/tts_question.wav
+    uv run --locked python scripts/ws_client_test.py --url wss://localhost:8766/ws out/tts_question.wav
 """
 
 import argparse

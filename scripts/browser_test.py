@@ -3,7 +3,7 @@
 Exercises the whole browser path: AudioWorklet capture + resampling, VAD, WebSocket streaming, live captions,
 browser-side tool execution, streamed 24 kHz playback. Saves screenshots to out/.
 
-    PLAYWRIGHT_BROWSERS_PATH=.pw-browsers python scripts/browser_test.py out/fake_mic.wav --seconds 85
+    PLAYWRIGHT_BROWSERS_PATH=.pw-browsers uv run --locked python scripts/browser_test.py out/fake_mic.wav --seconds 85
 """
 
 import argparse

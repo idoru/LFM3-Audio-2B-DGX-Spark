@@ -8,12 +8,17 @@ and live streaming audio. A web demo does hands-free voice chat and runs tool ca
 
 ## Run it
 
+On a DGX Spark with a CUDA 13 driver, install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+and make sure OpenSSL is available. From the repository root, run
+
 ```bash
-uv venv -p 3.12 .venv
-uv pip install -p .venv --index-strategy unsafe-best-match \
-  --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements.txt
-./run.sh            # https://<host>:8766  (self-signed cert generated on first run into certs/)
+./run.sh
 ```
+
+The launcher uses `uv run --locked --no-dev` to create a Python 3.12 environment in `.venv/` and install
+the runtime dependencies from `uv.lock`. The Linux ARM64 PyTorch wheel on PyPI includes CUDA 13 support.
+To install dependencies ahead of time, run `uv sync --locked --no-dev`. The first launch generates a
+self-signed certificate in `certs/` and downloads the model if needed.
 
 Open `https://<spark-ip>:8766` and accept the self-signed certificate. Browsers only allow the microphone
 over HTTPS or `localhost`. Click **Start mic** and talk. You can also type.
@@ -66,13 +71,33 @@ Tool results, barge-in and multi-turn memory all work on that cache.
 
 ## Verification
 
+Run the scripts from the repository root. The smoke test writes `out/tts_question.wav` for the engine
+and WebSocket tests. Use a writable cache for the model's Python modules.
+
+```bash
+export HF_MODULES_CACHE="$PWD/.hf_modules"
+uv run --locked python scripts/smoke_test.py
+uv run --locked python scripts/engine_test.py
+```
+
+With the demo running in another terminal, run the WebSocket and browser tests. The browser test needs
+a microphone recording at `out/fake_mic.wav` and Chromium from the Playwright development dependency.
+
+```bash
+uv run --locked python scripts/ws_client_test.py out/tts_question.wav
+uv run --locked python scripts/asr_check.py out/e2e_reply*.wav
+export PLAYWRIGHT_BROWSERS_PATH=.pw-browsers
+uv run --locked playwright install chromium
+uv run --locked python scripts/browser_test.py out/fake_mic.wav
+```
+
 | script | what it proves |
 |---|---|
 | `scripts/smoke_test.py` | Every model-card mode in BF16: TTS, ASR, text chat, voice chat, tool calls, live ASR. TTS→ASR round trip is exact. |
 | `scripts/engine_test.py` | Streamed mic audio, tool rounds, and multi-turn memory ("What city did I ask about?" → Paris). |
 | `scripts/ws_client_test.py out/tts_question.wav` | Acts as the browser over the WebSocket in real time: spoken turn, typed turn and barge-in. |
 | `scripts/asr_check.py out/e2e_reply*.wav` | Transcribes the **streamed** reply audio back to the generated text, word for word. |
-| `PLAYWRIGHT_BROWSERS_PATH=.pw-browsers scripts/browser_test.py out/fake_mic.wav` | Headless Chromium with a WAV as the microphone drives the real UI. Timer, theme, live Tokyo weather and a general question all happen in the page. |
+| `scripts/browser_test.py out/fake_mic.wav` | Headless Chromium with a WAV as the microphone drives the real UI. Timer, theme, live Tokyo weather and a general question all happen in the page. |
 
 ## Notes / gotchas found along the way
 
@@ -92,3 +117,6 @@ Tool results, barge-in and multi-turn memory all work on that cache.
 5. The causal-conv1d CUDA kernel isn't available for sm_121, so transformers falls back to PyTorch. Real-time
    performance is still comfortable. `torch.compile`/CUDA graphs around the decode step would be the next speedup.
 6. One GPU worker thread serves every connection. Two simultaneous users would share it, taking turns job by job.
+7. On the Spark, `uv pip check` flags `nvidia-cusparselt-cu13==0.8.1` because its ARM64 wheel uses
+   `sbsa` in its internal platform tag. uv may reinstall it on each run. PyTorch detected cuSPARSELt
+   and the model loaded on the GB10 with this wheel.

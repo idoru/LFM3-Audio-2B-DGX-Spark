@@ -1,0 +1,19 @@
+[project]
+name = "lfm3-audio-2b-dgx-spark"
+version = "0.1.0"
+description = "Live voice chat with LFM3-Audio-2B on NVIDIA DGX Spark"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "accelerate==1.16.0",
+    "fastapi==0.167.0",
+    "librosa==1.0.1",
+    "numpy==2.5.5",
+    "soundfile==0.14.0",
+    "torch==2.15.0",
+    "transformers==5.27.0",
+    "uvicorn[standard]==0.56.0",
+    "websockets==17.4",
+]
+
+[dependency-groups]
+dev = ["playwright==1.66.0"]

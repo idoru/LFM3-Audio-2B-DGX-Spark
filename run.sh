@@ -9,4 +9,4 @@ if [[ ! -f certs/cert.pem ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout certs/key.pem -out certs/cert.pem \
     -subj "/CN=$(hostname)" -addext "subjectAltName=DNS:$(hostname),DNS:localhost,IP:127.0.0.1,${ips}"
 fi
-exec .venv/bin/python -m server.app --port "${PORT:-8766}" --ssl-cert certs/cert.pem --ssl-key certs/key.pem "$@"
+exec uv run --locked --no-dev python -m server.app --port "${PORT:-8766}" --ssl-cert certs/cert.pem --ssl-key certs/key.pem "$@"

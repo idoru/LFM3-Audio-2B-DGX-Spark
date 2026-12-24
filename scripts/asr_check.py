@@ -1,5 +1,5 @@
 """Transcribe WAV files with LFM3-Audio-2B (used to check that streamed reply audio is intelligible).
-Also synthesizes extra test prompts: python scripts/asr_check.py --tts "text" out/name.wav"""
+Also synthesizes extra test prompts: uv run --locked python scripts/asr_check.py --tts "text" out/name.wav"""
 import sys, torch, soundfile as sf
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 mid = "LiquidAI/LFM3-Audio-2B"
